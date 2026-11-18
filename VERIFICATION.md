@@ -1,0 +1,499 @@
+# 本机验证记录（Windows 11 / Go 1.23 / mihomo v1.19.34）
+
+时间：2026-11-18 01:20–01:45（UTC+8）
+程序：`flapp-web.exe -addr 127.0.0.1:18080 -data ./data`
+说明：本机用两个「替身节点」验证链路机制——
+`HOP-A2 = socks5://127.0.0.1:17891`（本地第二个 mihomo，模拟入口线路）、
+`HOP-B2 = socks5://127.0.0.1:7890`（本机既有境外出口，模拟落地线路）。
+
+## 1. Web 与会话
+
+```
+GET /                      -> 200
+GET /api/state (未登录)     -> 401
+POST /api/login 正确口令    -> {"ok":true} + Set-Cookie: flapp_sess
+```
+
+## 2. 节点导入与链式配置
+
+```
+POST /api/sub/manual  {"text":"socks5://127.0.0.1:17891#HOP-A2\nsocks5://127.0.0.1:7890#HOP-B2"}
+  -> {"ok":true,"nodes":2,"source":"manual"}
+
+POST /api/chain {"exit":"HOP-B2","entries":["HOP-A2"]}
+  -> {"ok":true,"chain":"CHAIN HOP-A2 → HOP-B2","message":"已保存并重启内核"}
+```
+
+生成的 `data/core/config.yaml` 片段（链式由 `dialer-proxy` 逐级串起）：
+
+```yaml
+proxies:
+    - {name: HOP-A2, type: socks5, server: 127.0.0.1, port: 17891, udp: true}
+    - {name: HOP-B2, type: socks5, server: 127.0.0.1, port: 7890,  udp: true}
+    - {name: CHAIN HOP-A2 → HOP-B2-hop1, type: socks5, server: 127.0.0.1, port: 17891}
+    - {name: CHAIN HOP-A2 → HOP-B2, type: socks5, server: 127.0.0.1, port: 7890,
+       dialer-proxy: CHAIN HOP-A2 → HOP-B2-hop1}
+mixed-port: 17890
+authentication: ["demo-user:***"]
+allow-lan: true
+external-controller: 127.0.0.1:19090
+rules: [..., "MATCH,PROXY"]
+```
+
+## 3. 代理入口鉴权
+
+```
+curl -x http://127.0.0.1:17890 https://ipinfo.io/json
+  -> curl: (56) CONNECT tunnel failed, response 407      # 未带凭据被拒
+
+curl -x http://demo-user:***@127.0.0.1:17890 https://ipinfo.io/json
+  -> HTTP 200 {"ip":"…","country":"US","org":"AS55201 SkyQuantum Internet Service",
+                "city":"Houston","timezone":"America/Chicago"}
+```
+
+## 4. 链式真实走通（正面）
+
+```
+POST /api/node/delay {"name":"CHAIN HOP-A2 → HOP-B2"} -> {"ok":true,"delay":391}
+POST /api/node/delay {"name":"HOP-B2"}                -> {"ok":true,"delay":814}
+
+GET /api/runtime
+  PROXY [Selector] now=CHAIN HOP-A2 → HOP-B2
+  AUTO  [URLTest]  now=HOP-B2
+```
+
+mihomo `/connections` 抓到的连接链（请求 `https://www.gstatic.com/generate_204`）：
+
+```
+host=www.gstatic.com  chains=[CHAIN HOP-A2 → HOP-B2 | PROXY]  rule=Match
+host=(跳点拨号)        chains=[CHAIN HOP-A2 → HOP-B2-hop1]
+```
+
+## 5. 链式反向证明（停掉跳点 A）
+
+停掉 17891 后再访问，内核日志点名跳点，证明落地的拨号确实经过跳点：
+
+```
+[TCP] dial PROXY (match Match/) 127.0.0.1:60069 --> ipinfo.io:443 error:
+  127.0.0.1:7890 connect error: 127.0.0.1:17891 connect error:
+  dial tcp 127.0.0.1:17891: connectex: No connection could be made because the target machine actively refused it.
+```
+
+恢复跳点后立刻恢复 200（见 §3）。
+
+## 6. 内核管理
+
+```
+启动：端口未就绪不返回成功（就绪探测，最多 45s），失败回传内核日志
+配置错误示例：ProxyGroup 自环 -> "内核启动失败：… loop is detected in ProxyGroup"
+端口冲突示例：-> {"error":"端口 17890 已被占用（可能是上次残留的内核进程），请先结束进程或换端口"}
+GET /api/config.yaml -> 200，导出完整 mihomo 配置（2.2 KB）
+```
+
+## 6.1 内核接管（进程自愈）
+
+只杀 Web 进程、保留内核，再启动 Web：
+
+```
+start  -> running=True pid=17556   （写入 data/core/core.pid = 17556）
+kill flapp-web（mihomo 仍在）
+重启   -> app.err: "已接管上次运行的内核进程"
+GET /api/state -> running=True pid=17556
+stop   -> running=False，mihomo 进程数 0，pid 文件已删除
+```
+
+## 6.2 自愈拉取（面板被墙时经节点回环）
+
+把订阅地址换成一个"直连被墙、经节点可达"的 URL（`https://www.youtube.com/robots.txt`）：
+
+```json
+{"ok":true,"nodes":2,"source":"url","via":"via-node",
+ "warn":"订阅解析失败: …（内容不是订阅，符合预期）"}
+```
+
+说明：直连失败（`An attempt was made to access a socket in a way forbidden by its access permissions`）
+后，程序自动改走 `socks5://用户名:密码@127.0.0.1:17890`（即经已选节点），成功拿到内容。
+`via=via-node` 即证明走的是回环路径。
+
+## 6.3 环境自检
+
+```
+GET /api/selfcheck
+OK   内核可执行 :: Mihomo Meta v1.19.34 windows amd64 with go1.26.11 …
+OK   代理端口监听 :: 127.0.0.1:17890
+OK   内核运行 :: pid=…
+OK   DNS redacted.example.com :: <6 个 IP>
+FAIL 面板[direct] redacted.example.com :: context deadline exceeded
+```
+
+## 7. 面板可达性（为什么没用真实节点）
+
+```
+GET /api/panel/diagnose
+  https://redacted.example.com  -> context deadline exceeded
+  https://redacted.example.com  -> context deadline exceeded
+  https://redacted.example.com   -> context deadline exceeded
+
+curl 直连：全部 timeout
+curl 经境外代理（US 出口）：全部 timeout
+check-host 5 个海外节点：DE/FR/IN/US timeout，仅 IR 返回 404
+```
+
+结论：面板服务端当前对外不可达，账号订阅无法刷新，因此本机验证使用替身节点。
+软件侧到真实订阅只差「面板能连通」这一步。
+
+## 8. 客户端加密配置的解密（`APEX\x02`）
+
+原客户端把订阅地址、链式选择加密落盘。逆向出完整链路并实现（`internal/clientimport`）：
+
+```
+flutter_secure_storage.dat  --DPAPI(当前用户)-->  JSON:
+  {"apex_profile_file_key_v3":"<base64 24B>", "xboard_token":"...", "xboard_saved_password_v2":"..."}
+
+payload = "APEX" | 0x02 | nonce[12] | AES-GCM(plaintext + tag)
+key     = base64_decode(apex_profile_file_key_v3)   # 24 字节 → AES-192-GCM
+```
+
+实测解出（`flapp-web.exe -import-client`）：
+
+```json
+{
+  "email": "<账号邮箱>",
+  "subscribe_url": "https://api.example.com/api/v1/client/subscribe?token=T_…",
+  "panel_token": "xmJbh…（209 字符）",
+  "nodes": [{"name":"clean","type":"http","server":"<自有服务器>","port":5001,
+             "username":"<自建节点用户名>","password":"<自建节点密码>","tls":false,"udp":true}],
+  "chain": {"entry":"香港-01","exit":"clean"},
+  "account": {"plan_name":"特价小流量年付","transfer_limit":53687091200,
+              "expire_at":"2026-12-03T22:46:04.000"}
+}
+```
+
+**结论**：该账号的真实用法是「机场节点 `香港-01`（入口）→ 自建 `clean`（落地）」。
+客户端缓存的订阅域名是 `api.example.com` 占位值，面板侧数据已失效。
+
+> 过程中修掉一个真实 bug：DPAPI 解密后 `LocalFree` 早于拷贝，导致读到已释放内存
+> （症状：解出的 JSON 前 16 字节是堆指针）。改为先 `copy` 再 `LocalFree`。
+
+## 9. Web 端导入与自动刷新
+
+```
+POST /api/import/client  <- -import-client 的 JSON
+  -> {"added":0,"skipped":1,"chain":{"entry":null,"exit":"clean"},"ok":true}
+GET  /api/state -> account: plan=特价小流量年付 total=53687091200 expire=1796337964 src=client-import
+
+POST /api/sub/auto {"hours":6} -> {"ok":true,"hours":6}
+GET  /api/state -> auto_refresh: {"hours":6,"message":""}
+```
+
+导入不会覆盖用户已有的链式选择（仅在原本为空时吸收）。
+
+## 10. 关于 404 的更正（2026-11-18 13:5x）
+
+先前把 `/api/v1/guest/comm/config` 等路径的 404 判为"面板下线"，**这是错的**。复核结论：
+
+- 客户端进程当时**保持 4 条到面板 IP 的 443 长连接**，服务是活的；
+- 客户端内存里的真实接口是 `/api-v2/<随机串>`、`/v2/feed/access-token`、`fldv1.*` 系列域名，
+  并不是 `/api/v1/*`；
+- 这类订阅链接是**一次性/短时效**的，重放旧 token 只会得到 nginx 404（默认 vhost 兜底）；
+- 客户端缓存的 `subscribeUrl` 是 `api.example.com` 占位值，直接拿来请求必然 404。
+
+结论：404 是**路径与一次性 token** 的问题，不是服务下线。
+
+## 11. 真实账号的端到端验证（本轮补上）
+
+从**运行中的客户端内存**导出节点列表（`tools/dump_client_nodes.ps1`）：
+
+```
+已导出 72 个节点 -> nodes_from_client.yaml
+类型：anytls × 72（香港 / 台湾 / 新加坡 / 日本 / 美国 / 英国 / 马来西亚 / 土耳其）
+服务器：axals-…redacted-host.com:141xx
+```
+
+导入本系统后，经**带账号密码的代理入口**访问外网：
+
+| 场景 | 结果 |
+|---|---|
+| 单跳 出口=香港-01 | `http=200`，`country=HK`，`city=Hong Kong`，IP `REDACTED_IP` |
+| **双跳 香港-01 → 美国-01** | `http=200`，`country=US`，`city=Draper`，IP `REDACTED_IP` |
+| `/api/runtime` | `PROXY now=CHAIN 香港-01 → 美国-01` |
+| 节点测速 | 香港-01 `273ms`、新加坡-01 `289ms` |
+
+即：**真实机场节点 + 真实两跳链式 + 带鉴权的对外代理入口，全链路已在本机实测通过。**
+
+## 12. 本轮补证（2026-11-18 20:30–21:25）
+
+### 12.1 面板 API 的真实域名与端点（运行中客户端内存取证）
+
+工具：`分析/脚本/memscan_api.ps1`（只读 `OpenProcess`，不改动目标进程）。在客户端运行状态下命中：
+
+```
+/api/v1/client/subscribe?token=…
+https://redacted.example.com/api/v1/user/getSubscribe
+https://redacted.example.com/v2/feed/access-token
+https://redacted.example.com/api/v1/user/info
+/passport/auth/login、/passport/auth/token2Login、/passport/auth/register …
+远程配置源（带 ?t= 缓存戳）：redacted.example.com/remote-config.json、
+  redacted.example.com:59991/remote-config.json、以及一个 IPv6 字面量源
+```
+
+结论：**API 前缀就是 `/api/v1`**，客户端并没有使用混淆前缀；此前「前缀未探明」的判断作废。
+DNS 侧 `redacted.example.com` 还有 CNAME `redacted.example.com`（6 个 A 记录）。
+
+### 12.2 面板可达性矩阵（本轮全部失败）
+
+| 路径 | 结果 |
+|---|---|
+| 本机直连 `redacted.example.com` | `context deadline exceeded` |
+| 经 香港-01 / 台湾-01 / 日本-01 / 新加坡-01 / 美国-01 / 英国-01 | 全部超时 |
+| 经 `CHAIN 香港-01 → clean`（美国出口） | 超时 |
+| `http://redacted.example.com`（80 端口） | mihomo 回 `502`（隧道建立失败） |
+| `redacted.example.com` 同上 | 超时 |
+| 远程配置 CDN `cdno01/apisa/tcdn` 的 `/remote-config.json` | `404`（文件已撤） |
+| 客户端自身 | 启动后 `lastUpdateDate` 仍为 13:54:53，未能刷新 ← 与"面板不可达"一致 |
+
+即：**面板服务侧当前不可达，与代码路径无关**。订阅 token 与面板同域，订阅直链刷新同样无从验证。
+
+### 12.3 订阅地址占位主机改写（新功能实测）
+
+```
+POST /api/sub/manual {"url":"https://api.example.com/api/v1/client/subscribe?token=T_deadbeef"}
+-> 502，errors 里依次尝试 4 个候选：
+   api.example.com / redacted.example.com / redacted.example.com / redacted.example.com
+```
+
+旧版本只会请求 `api.example.com` 直接失败；现在会把客户端缓存的占位主机换成面板域名逐个试，
+成功时把可用地址回写到 `subscribe_url`，供定时任务复用。
+
+### 12.4 自建 `clean` 节点的链式验证（用户诉求 2）
+
+```
+导入 clean（http，:5001）           -> nodes=73
+POST /api/chain {exit:clean, entries:[香港-01]} -> CHAIN 香港-01 → clean，"已保存并重启内核"
+POST /api/node/delay {name:"clean"}             -> API 503（单独直连不可用）
+POST /api/node/delay {name:"CHAIN 香港-01 → clean"} -> delay=2655ms
+经代理入口 GET https://ipinfo.io/json            -> 200
+   ip=clean 服务器公网 IP，country=US，city=Houston，org=AS55201 SkyQuantum
+自愈拉取（经该链）                               -> via=via-node 成功
+```
+
+结论：`clean` 单独当出口不通、以机场线路为入口的链式可用，与用户描述一致；
+程序侧无需改代码，只需保留入口节点（README §5 已写明规则）。
+
+### 12.5 本轮代码改动
+
+| 文件 | 改动 |
+|---|---|
+| `internal/panel/panel.go` | `DefaultDomains` 换成本轮实测域名；新增 `IsPlaceholderHost` / `ReplaceHost`（非占位地址原样返回） |
+| `internal/panel/panel_test.go` | 新增单元测试：`go test ./internal/panel` 通过 |
+| `internal/webui/server.go` | 订阅刷新 / 手动导入 / 定时刷新 / 面板登录统一走「候选地址」：占位主机按 面板地址→额外域名→内置域名 逐个替换，成功即回写 `subscribe_url`；`/api/chain` 对「自建出口但没选入口」给出提示 |
+| `dist/package/` | Windows、linux-amd64、linux-arm64 三个产物重建；`go vet ./...` 干净 |
+
+
+## 13. VPS 实机部署与 UI 修正（2026-11-18 22:20–22:50）
+
+目标机：`REDACTED_IP`，Ubuntu 26.04 LTS / x86_64 / 1.7G 内存，`8080` 与 `7890` 空闲，无 docker，ufw 未启用。
+
+### 13.1 部署
+
+```
+scp flapp-web-deploy.zip -> /root ; unzip -> /root/flapp-pkg ; bash install.sh 8080
+```
+
+- `install.sh` 的 GitHub 下载 mihomo 卡住（`objects.githubusercontent.com` 慢），
+  改用包自带的 `dist/vendor/mihomo-linux-amd64-compatible-v1.19.34.gz` 预置到
+  `/opt/flapp/data/core/mihomo` 后重跑脚本，跳过下载步骤。
+- 结果：`systemctl status flapp-web` active，`*:8080` / `*:7890` 已监听。
+
+### 13.2 端到端实测（VPS 侧 + 外网侧）
+
+| 项 | 结果 |
+|---|---|
+| 节点导入 | `nodes_from_client.yaml` → 72 个；再导入 client JSON → +`clean`，共 73 |
+| 链式 | `CHAIN 香港-01 → clean`，`/api/health` 321ms |
+| 代理 HTTP + 正确凭据 | `200`，出口 `US / Houston`（clean 服务器） |
+| 代理 HTTP 无凭据 | `407` |
+| 代理 HTTP 错密码 | `403` |
+| 代理 SOCKS5 + 正确凭据 | `200` |
+| 从我方机器经 `VPS:7890` 访问 `ipinfo.io` | `200`，`country=US` |
+| 公网端口连通性 | `7890` / `8080` 均可从外部 TCP 建连 |
+
+### 13.3 面板在 VPS 上的可达性（再次确认）
+
+```
+GET /api/v1/guest/comm/config            -> 404  nginx/1.30.5   0.11s
+GET /api/v1/passport/auth/login          -> 404
+GET /api/v1/user/getSubscribe            -> 404
+GET /v2/feed/access-token                -> 404
+GET /api/v1/client/subscribe?token=…     -> CN 边缘超时 / 海外边缘 404 nginx/1.31.6
+DNS：@1.1.1.1 -> panel-overseas（1 IP）；@8.8.8.8 / @223.5.5.5 / @119.29.29.29 -> panel-cn（6 IP）
+逐个 IP --resolve 探测：全部 nginx 默认站 404
+```
+
+即：**面板 vhost 在 CDN 上已不存在**，与出口位置无关。节点链路不受影响。
+
+### 13.4 本轮 UI / 后端修正
+
+| 问题 | 修正 |
+|---|---|
+| 「尚未配置订阅地址，请先登录面板」与 Web 管理登录混淆 | 返回值拆成 `error` + `hint`，明确“面板登录 ≠ Web 登录，面板不可达时请粘贴订阅链接” |
+| 点「登录面板」一直转圈 | 面板登录改 fail-fast：每域名 10s、总上限 45s，实测 30s 返回；错误带上 `hint` |
+| 已用 / 总量 显示为 0 | `clientimport` 增读 `flutter.config → profiles[0].subscriptionInfo`（upload/download/total/expire），重新导入后显示 `7.40 GiB / 50 GiB`，到期 `2026-12-03 22:46` |
+| 登录失败原因不可读 | 前端 `#panelMsg` 改为多行展示（`white-space: pre-line`），逐条列出每个域名/路径的失败原因 |
+
+## 14. 复核逆向产物：面板域名到底在不在客户端里（2026-11-18 22:55）
+
+用户质疑「链接是不是你写错了」，于是把逆向产物重新逐项核了一遍：
+
+| 位置 | 检索方式 | 结果 |
+|---|---|---|
+| `data/app.so` | 全文搜 `redacted` / `redacted` / `panel` / `axapi` | **0 命中**；只有 3 个配置源域名（redacted-host / redacted-host / redacted-host），没有面板域名 |
+| `shared_preferences.json` → `flutter.config.profiles[0].url` | `APEX` 解密 | `https://api.example.com/api/v1/client/subscribe?token=T_…`（host 是占位值） |
+| 同上 → `xboard_domain_subscription.subscribeUrl` | `APEX` 解密 | 同上形态，**另一个 token** |
+| `proxy_chain.json` | `APEX` 解密 | 只有 `clean` 节点与「香港-01 → clean」，无 URL |
+| 三个远程配置源（含 `?t=` 时间戳、Dart UA、`:59991` 变体） | 实请求 | `reset by peer` / `404`，全部失败 |
+| 客户端自身 | 运行 2 分钟后读取 `lastUpdateDate` | 仍停在 13:54:53，**它自己也刷不动** |
+
+结论：**面板域名只存在于「一次成功的 `remote-config.json` 下发」中，客户端不落盘**。
+`api.example.com` 是面板下发的占位 host，运行时由客户端用域名池替换——域名池现在拿不到。
+
+### 14.1 新增：按客户端方式发现域名
+
+`internal/panel` 新增 `DiscoverDomains`：对 3 个配置源附 `?t=<毫秒时间戳>`、UA 用 `Dart/3.9 (dart:io)`，
+按 `XOR + Base64` 解码（内置候选密钥表），返回 `domains / api_prefix / panel_type`。
+Web 侧新增 `POST /api/panel/discover` 与「自动发现域名」按钮；「登录面板」在地址留空时也会先走这一步。
+
+实测（VPS，耗时 1s）：
+
+```
+{"ok":false,"error":"远程配置源全部不可达，拿不到面板域名",
+ "errors":[
+   {"source":"https://redacted.example.com/remote-config.json","error":"read: connection reset by peer"},
+   {"source":"https://redacted.example.com/remote-config.json","error":"HTTP 404 (153 字节)"},
+   {"source":"https://redacted.example.com/remote-config.json","error":"HTTP 404 (153 字节)"}]}
+```
+
+即：实现已与客户端同构，失败点是配置源本身不可用，不是路径/参数写错。
+
+## 15. 长期运行三种入口与今晚的实测结论（2026-11-18 23:20–00:10）
+
+### 15.1 面板风控现状（重要）
+
+- 官方客户端 23:39:11 **刷新成功**（`lastUpdateDate` 前移，流量计数上涨）；
+- 同样的账号密码，用本程序（Go）从**本机**与**VPS**各登录一次，3 个域名全部 `404` / `timeout`；
+- 结论：面板对「非客户端指纹 + 机房/被探测过的 IP」会直接回默认 404 或超时。
+  **不要用程序反复重试面板**，那正是触发风控的动作。
+
+### 15.2 新增 CLI（不需要 Web 控制台）
+
+```
+# 1) 从本机客户端读出邮箱+密码，写进 data/config.json（密码不打印、不落日志）
+flapp-web -data ./data -import-creds
+
+# 2) 用账号密码登录面板 → 取订阅地址 → 拉节点 → 落盘
+flapp-web -data ./data -panel-login
+```
+
+守护进程另有保守重登：订阅刷新失败且已保存账号密码时，**冷却 6 小时**才重登一次，
+避免把面板打到风控（`internal/webui/maybeRelogin`）。
+
+### 15.3 零面板依赖的同步（推荐在能连面板的机器上跑）
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\sync_to_vps.ps1 `
+  -Vps <VPS> -AdminPass <Web 管理密码> -ImportJson <含 clean 节点的 JSON>
+```
+
+流程：本机读客户端内存导出节点 → 上传 → VPS 覆写节点 → 补回 `clean` 与链式 → 重启内核 → 健康检查。
+**全程不访问面板**，因此不触发风控。
+
+### 15.4 今晚踩到的两个真实故障
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 同步后代理全挂，日志 `dns resolve failed: couldn't find ip` | 机场 23:39 轮换了节点域名，新域名 `axbtapp-…redacted-host.com` CNAME 到 `redacted.example.com`，**该目标既无 A 也无 AAAA** | 回滚到可用的旧节点清单；`sync_to_vps.ps1` 增加 DNS 预检，解析失败默认中止（`-Force` 可强制） |
+| VPS 重启后内核不自启 | systemd 单元没设 `FLAPP_AUTOSTART` | 单元加 `Environment=FLAPP_AUTOSTART=1`；`install.sh` 同步修改 |
+
+另修：`/api/import/client` 现在只在**出口为空**时补出口、入口为空时补入口，避免同步后链式被清空；
+mihomo 的 `proxy-server-nameserver` 增加 `1.1.1.1` / `8.8.8.8`，否则海外 VPS 上节点域名解析失败。
+
+### 15.5 当前 VPS 状态（00:05）
+
+```
+nodes 73            链式 香港-01 → clean
+/api/health         307ms ok
+出口                经 7890 访问 ipinfo -> US / Houston（clean 服务器）
+内核                自动启动（Environment=FLAPP_AUTOSTART=1）
+```
+
+### 15.6 前端「节点/链式看不到」的根因（次日 00:15）
+
+`index.html` 里缺少 `#healthLine` 元素，而 `renderOverview()` 直接写 `$("#healthLine").textContent`，
+一次 `TypeError` 就让 `refreshState()` 中断，后面的 `renderNodes()` / `renderChain()` 再也不执行 ——
+接口其实一直返回 73 个节点与 `香港-01 → clean`，是页面渲染挂了。
+
+修复：补回 `#healthLine`（当前出口卡片下方），并给 `refreshState()` 加逐块 try/catch，
+单个渲染块出错不再拖垮整页。已部署到 VPS 并核验：served HTML/JS 中 60 个 `$("#id")` 全部存在。
+
+## 16. 双出口（A/B）+ 自动测速（2026-11-19 00:30）
+
+### 16.1 实现
+
+mihomo 用 `listeners` 绑定两个入口，各自 `proxy:` 到不同组：
+
+```yaml
+mixed-port: 0
+authentication: ["demo-user:****"]
+listeners:
+  - {name: proxy-a, type: mixed, listen: 0.0.0.0, port: 7890, proxy: BEST}
+  - {name: proxy-b, type: mixed, listen: 0.0.0.0, port: 7891, proxy: PROXY}
+proxy-groups:
+  - {name: BEST, type: url-test, url: "http://cp.cloudflare.com/generate_204", interval: 300, tolerance: 50, proxies: [全部节点]}
+  - {name: PROXY, type: select, proxies: [CHAIN …, 全部节点]}
+```
+
+- **A 口 7890** → `BEST`（url-test 持续测速，自动停在最低延迟节点）；
+- **B 口 7891** → `PROXY`（你选的链式：入口 → 出口）；
+- `authentication` 对两个 listener 同时生效（无凭据 407、错密码 403）。
+
+自动测速：
+
+- `POST /api/nodes/speedtest`：12 并发全量测速，按延迟升序返回，标记最快节点；
+- 后台每 `speed_minutes`（默认 10 分钟）自动跑一次；
+- 结果进 `/api/state` 的 `delays / best_node / speed_at`，节点表显示延迟与「最快」标签。
+
+### 16.2 实测（VPS）
+
+```
+inbound:  A=7890  B=7891  user=demo-user
+speedtest: ok=70/73  best=香港-11 99ms   （5 秒）
+           香港-11 99 / 日本-07 135 / 日本-02 135 / 日本-06 137 / 日本-01 138
+runtime:   BEST=香港-11        PROXY=CHAIN 香港-01 → clean
+A 口 7890: 200  country=HK  city=Hong Kong
+B 口 7891: 200  country=US  city=Houston（clean 服务器）
+鉴权:      A/B 无凭据均 407；A/B 错密码均 403
+```
+
+`/api/state`：`delays` 73 项、`best_node=香港-11`、`speed_minutes=10`。
+UI：`inPortB` 与「全部测速」按钮已上线，served HTML/JS 的 60 个 `$("#id")` 全部存在（无缺失）。
+
+### 16.3 A/B 独立性验证（Cloudflare trace，避开 ipinfo 限流）
+
+| 场景 | A 口 7890 | B 口 7891 |
+|---|---|---|
+| 默认（B = 香港-01 → clean） | `loc=HK` | `loc=US` |
+| B 切成 台湾-01（单出口） | `loc=JP` | `loc=TW` |
+| B 切回 香港-01 → clean | `loc=SG` | `loc=US` |
+
+即：B 口严格跟随「链式代理」页的自定义选择；A 口始终走 url-test 选出的最快节点，
+两者互不影响。切换链式会重启内核，A 口的最快节点会随测速重新收敛。
+
+另外补了**启动即测速**：服务起来后内核就绪即跑一次全量测速，
+无需等 10 分钟周期（实测重启后 20 秒内 `best_node` 已就绪，`delays` 73 项）。
+
+### 16.4 自动测速间隔（2026-11-19 00:55）
+
+- 新增 `POST /api/speed/auto {"hours":N}`（0=关闭，上限 168 小时），节点页有「自动测速每 __ 小时」输入框 + 保存按钮；
+- 内部仍以分钟存储（`speed_minutes`），负数表示关闭；`/api/state` 同时返回 `speed_minutes` 与 `speed_hours`；
+- VPS 已设为 **4 小时**：`speed_minutes=240`、`speed_hours=4`，配置已落盘（重启保持）；
+- 启动即测速仍然保留：服务起来后内核就绪即跑一次，`best_node`/`delays` 立即有值。

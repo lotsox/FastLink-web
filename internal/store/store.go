@@ -1,0 +1,222 @@
+package store
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// Node 是订阅里解析出来的一个代理节点（保留 mihomo 原生字段）
+type Node struct {
+	Name   string                 `json:"name"`
+	Type   string                 `json:"type"`
+	Server string                 `json:"server"`
+	Port   int                    `json:"port"`
+	Raw    map[string]interface{} `json:"raw"`
+}
+
+type Account struct {
+	Email       string  `json:"email"`
+	PlanName    string  `json:"plan_name"`
+	Upload      int64   `json:"upload"`
+	Download    int64   `json:"download"`
+	Total       int64   `json:"total"`
+	ExpireUnix  int64   `json:"expire_unix"`
+	LastRefresh int64   `json:"last_refresh"`
+	Source      string  `json:"source"` // subscription | manual
+	SubUserInfo string  `json:"sub_userinfo"`
+	SpeedLimit  float64 `json:"speed_limit,omitempty"`
+}
+
+type Config struct {
+	Mu sync.Mutex `json:"-"`
+
+	// Web 管理端
+	AdminUser string `json:"admin_user"`
+	AdminSalt string `json:"admin_salt"`
+	AdminPass string `json:"admin_hash"`
+
+	// 面板（XBoard / V2Board）
+	PanelBase       string   `json:"panel_base"`
+	PanelExtra      []string `json:"panel_extra_domains"`
+	PanelEmail      string   `json:"panel_email"`
+	PanelToken      string   `json:"panel_token"`
+	PanelSecret     string   `json:"panel_secret"` // 登录 password，用于自动重新登录
+	SubURL          string   `json:"subscribe_url"`
+	SubRefreshHours int      `json:"sub_refresh_hours"`
+	APIPrefix       string   `json:"api_prefix"`
+	HealthMinutes   int      `json:"health_minutes"`
+	SubUA           string   `json:"sub_ua"`
+	FetchProxy      string   `json:"fetch_proxy"` // 拉取订阅时使用的上游代理（可选）
+
+	// 代理入口
+	ListenAddr   string `json:"listen_addr"`
+	ListenPort   int    `json:"listen_port"`   // A 口：自动选择最低延迟节点
+	ListenPortB  int    `json:"listen_port_b"` // B 口：链式代理（用户自定义）
+	SpeedMinutes int    `json:"speed_minutes"` // 自动测速间隔（分钟，0=关闭）
+	AuthUser     string `json:"auth_user"`
+	AuthPass     string `json:"auth_pass"`
+
+	// 线路与链式
+	ExitNode   string   `json:"exit_node"`
+	EntryNodes []string `json:"entry_nodes"`
+
+	// 内核
+	CorePath  string `json:"core_path"`
+	APIAddr   string `json:"api_addr"`
+	APISecret string `json:"api_secret"`
+	LogLevel  string `json:"log_level"`
+
+	// 数据
+	Nodes   []Node  `json:"nodes"`
+	Account Account `json:"account"`
+	SubRaw  string  `json:"sub_raw"`
+}
+
+var (
+	mu      sync.Mutex
+	path    string
+	current *Config
+	dataDir string
+)
+
+func DataDir() string { return dataDir }
+
+func WorkDir(sub ...string) string {
+	p := dataDir
+	for _, s := range sub {
+		p = filepath.Join(p, s)
+	}
+	_ = os.MkdirAll(p, 0o755)
+	return p
+}
+
+func Open(dir string) (*Config, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	dataDir = dir
+	_ = os.MkdirAll(dir, 0o755)
+	path = filepath.Join(dir, "config.json")
+	cfg := &Config{}
+	b, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(b, cfg); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	defaults(cfg)
+	current = cfg
+	return cfg, nil
+}
+
+func defaults(c *Config) {
+	if c.AdminUser == "" {
+		c.AdminUser = "admin"
+	}
+	if c.AdminSalt == "" {
+		c.AdminSalt = randToken(16)
+	}
+	if c.AdminPass == "" {
+		c.AdminPass = HashPassword(randAlnum(12), c.AdminSalt)
+	}
+	if c.ListenAddr == "" {
+		c.ListenAddr = "0.0.0.0"
+	}
+	if c.ListenPort == 0 {
+		c.ListenPort = 7890
+	}
+	if c.ListenPortB == 0 || c.ListenPortB == c.ListenPort {
+		c.ListenPortB = c.ListenPort + 1
+	}
+	if c.SpeedMinutes == 0 {
+		c.SpeedMinutes = 10
+	}
+	if c.AuthUser == "" {
+		c.AuthUser = "flapp"
+	}
+	if c.AuthPass == "" {
+		c.AuthPass = randToken(10)
+	}
+	if c.APIAddr == "" {
+		c.APIAddr = "127.0.0.1:19090"
+	}
+	if c.APISecret == "" {
+		c.APISecret = randToken(16)
+	}
+	if c.SubUA == "" {
+		c.SubUA = "mihomo/1.19.0"
+	}
+	if c.SubRefreshHours == 0 {
+		c.SubRefreshHours = 12
+	}
+	if c.APIPrefix == "" {
+		c.APIPrefix = "/api/v1"
+	}
+	if c.HealthMinutes == 0 {
+		c.HealthMinutes = 10
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.CorePath == "" {
+		c.CorePath = filepath.Join(dataDir, "core", coreFileName())
+	}
+}
+
+func Get() *Config { mu.Lock(); defer mu.Unlock(); return current }
+
+func Save() error {
+	mu.Lock()
+	defer mu.Unlock()
+	return saveLocked()
+}
+
+func saveLocked() error {
+	if current == nil {
+		return errors.New("store not opened")
+	}
+	b, err := json.MarshalIndent(current, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func randToken(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func RandToken(n int) string { return randToken(n) }
+
+// HashPassword PBKDF2-HMAC-SHA256，无外部依赖
+func HashPassword(pw, salt string) string {
+	s := []byte(salt)
+	h := hmac.New(sha256.New, s)
+	h.Write([]byte(pw))
+	dk := h.Sum(nil)
+	for i := 0; i < 20000; i++ {
+		h = hmac.New(sha256.New, dk)
+		h.Write([]byte(pw + salt))
+		dk = h.Sum(nil)
+	}
+	return base64.StdEncoding.EncodeToString(dk)
+}
+
+func CheckPassword(hash, pw, salt string) bool {
+	return hmac.Equal([]byte(hash), []byte(HashPassword(pw, salt)))
+}

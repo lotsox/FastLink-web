@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flapp Web · 机场代理网关</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="login" class="login-wrap hidden">
+  <form class="login-card" id="loginForm">
+    <h1>Flapp Web</h1>
+    <p class="muted">把机场订阅变成可远程使用的代理网关</p>
+    <label>用户名<input id="loginUser" value="admin" autocomplete="username"></label>
+    <label>密码<input id="loginPass" type="password" autocomplete="current-password"></label>
+    <button class="primary" type="submit">登录</button>
+    <div class="err" id="loginErr"></div>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <div class="brand">Flapp Web<span class="dot" id="engineDot"></span></div>
+    <nav>
+      <button data-tab="overview" class="active">概览</button>
+      <button data-tab="nodes">节点</button>
+      <button data-tab="chain">链式代理</button>
+      <button data-tab="inbound">代理入口</button>
+      <button data-tab="logs">日志</button>
+      <button data-tab="help">部署</button>
+    </nav>
+    <button class="ghost" id="logoutBtn">退出</button>
+  </header>
+
+  <main>
+    <section id="tab-overview" class="tab active">
+      <div class="grid">
+        <div class="card">
+          <h2>账号</h2>
+          <div id="accountBox" class="kv"></div>
+          <div class="bar"><div id="trafficBar"></div></div>
+          <div class="row">
+            <button class="primary" id="refreshSub">刷新订阅</button>
+            <button class="ghost" id="relogin">重新登录面板</button>
+          </div>
+          <div class="row">
+            <label class="inline">自动刷新间隔（小时，0=关闭）
+              <input id="subAuto" type="number" min="0" max="720" style="width:90px">
+            </label>
+            <button class="ghost" id="saveAuto">保存</button>
+            <span class="muted" id="autoMsg"></span>
+          </div>
+        </div>
+        <div class="card">
+          <h2>内核</h2>
+          <div id="engineBox" class="kv"></div>
+          <div class="row">
+            <button class="primary" id="engineStart">启动</button>
+            <button class="ghost" id="engineRestart">重启</button>
+            <button class="danger" id="engineStop">停止</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>当前出口</h2>
+          <div id="exitBox" class="kv"></div>
+          <div id="healthLine" class="muted" style="margin-top:8px">尚未检查</div>
+        </div>
+        <div class="card">
+          <h2>环境自检</h2>
+          <p class="muted">检查内核、端口、DNS 与面板可达性（含"经节点回环"）</p>
+          <div class="row"><button class="ghost" id="selfcheck">开始自检</button></div>
+          <pre class="code" id="selfcheckBox" style="max-height:220px">—</pre>
+        </div>
+      </div>
+      <div class="card">
+        <h2>登录面板</h2>
+        <div class="form-row">
+          <label>面板地址（留空自动尝试）<input id="panelBase" placeholder="https://panel.example.com"></label>
+          <label>邮箱<input id="panelEmail" placeholder="you@example.com"></label>
+          <label>密码<input id="panelPass" type="password"></label>
+          <label>拉取用上游代理（可选）<input id="fetchProxy" placeholder="http://127.0.0.1:7890"></label>
+          <label>API 前缀<input id="apiPrefix" placeholder="/api/v1"></label>
+        </div>
+        <div class="row">
+          <button class="primary" id="panelLogin">登录并获取订阅</button>
+          <button class="ghost" id="panelDiscover">自动发现域名</button>
+          <span class="muted" id="panelMsg"></span>
+        </div>
+        <details>
+          <summary>手动导入订阅 / 节点</summary>
+          <div class="form-row">
+            <label>订阅地址<input id="manualUrl" placeholder="https://.../api/v1/client/subscribe?token=..."></label>
+          </div>
+          <textarea id="manualText" rows="6" placeholder="也可以直接粘贴 Clash 订阅 YAML，或一行一个节点链接：ss:// vmess:// trojan:// vless:// hysteria2:// tuic:// socks5:// http://"></textarea>
+          <div class="row">
+            <button class="ghost" id="manualImport">导入</button>
+            <span class="muted" id="manualMsg"></span>
+          </div>
+        </details>
+        <details>
+          <summary>从本机客户端导入（Windows）</summary>
+          <p class="muted">在装有 Fastlink 客户端且能正常使用的 Windows 机器上执行：
+            <code>flapp-web.exe -import-client</code>，把输出的 JSON 整段粘到下面。
+            程序会解密客户端的 <code>APEX\x02</code> 配置（DPAPI → AES-256-GCM），还原账号、订阅地址、自建节点与链式选择。</p>
+          <textarea id="clientJson" rows="6" placeholder='{"email":"...","subscribe_url":"...","nodes":[...],"chain":{...}}'></textarea>
+          <div class="row">
+            <button class="ghost" id="importClient">导入客户端配置</button>
+            <span class="muted" id="clientMsg"></span>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section id="tab-nodes" class="tab">
+      <div class="card">
+        <div class="row">
+          <input id="nodeSearch" placeholder="搜索节点…">
+          <button class="ghost" id="testAll">全部测速</button>
+          <label class="muted" style="display:flex;align-items:center;gap:6px">自动测速每
+            <input id="speedHours" type="number" min="0" max="168" step="1" value="4" style="width:70px">小时
+          </label>
+          <button class="ghost" id="saveSpeed">保存间隔</button>
+          <span class="muted" id="speedMsg"></span>
+          <span class="muted" id="nodeMsg"></span>
+        </div>
+        <div class="table-wrap"><table id="nodeTable">
+          <thead><tr><th>名称</th><th>类型</th><th>服务器</th><th>延迟</th><th>操作</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <section id="tab-chain" class="tab">
+      <div class="card">
+        <h2>链式代理（前置 → 落地）</h2>
+        <p class="muted">流量路径：你 → 入口节点 1 → 入口节点 2 → … → 出口节点 → 目标网站。<br>
+        不选入口时，直接使用出口节点。内核使用 mihomo 的 <code>dialer-proxy</code> 逐级串联，支持 UDP。</p>
+        <div class="chain-grid">
+          <div>
+            <label>入口节点（按顺序，可多选）</label>
+            <select id="entrySelect" multiple size="10"></select>
+          </div>
+          <div>
+            <label>出口节点（落地）</label>
+            <select id="exitSelect" size="10"></select>
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" id="saveChain">保存并应用</button>
+          <span class="muted" id="chainMsg"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-inbound" class="tab">
+      <div class="card">
+        <h2>对外代理入口</h2>
+        <p class="muted">两个入口，都支持 HTTP / SOCKS5 混合协议并带账号密码鉴权：<br>
+          <b>A 口</b> = 自动最低延迟节点（内核持续测速、自动切换）；<b>B 口</b> = 链式代理（入口 → 出口，在「链式代理」页自定义）。</p>
+        <div class="form-row">
+          <label>监听地址<input id="inListen" value="0.0.0.0"></label>
+          <label>A 口（最低延迟）<input id="inPort" type="number" value="7890"></label>
+          <label>B 口（链式）<input id="inPortB" type="number" value="7891"></label>
+          <label>用户名<input id="inUser"></label>
+          <label>密码<input id="inPass"></label>
+        </div>
+        <div class="row">
+          <button class="primary" id="saveInbound">保存并应用</button>
+          <span class="muted" id="inboundMsg"></span>
+        </div>
+        <pre class="code" id="usageBox"></pre>
+      </div>
+      <div class="card">
+        <h2>修改 Web 登录密码</h2>
+        <div class="form-row">
+          <label>原密码<input id="pwOld" type="password"></label>
+          <label>新密码<input id="pwNew" type="password"></label>
+        </div>
+        <div class="row"><button class="ghost" id="savePw">修改</button><span class="muted" id="pwMsg"></span></div>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="tab">
+      <div class="card">
+        <div class="row">
+          <button class="ghost" id="reloadLogs">刷新</button>
+          <span class="muted">显示内核最近输出</span>
+        </div>
+        <pre class="code logs" id="logBox"></pre>
+      </div>
+    </section>
+
+    <section id="tab-help" class="tab">
+      <div class="card">
+        <h2>在 VPS 上使用</h2>
+        <ol class="steps">
+          <li>把本程序与 mihomo 内核放到 VPS，运行 <code>./flapp-web -addr :8080 -data /opt/flapp/data</code>，或使用 <code>deploy/install.sh</code> 一键安装。</li>
+          <li>浏览器打开 <code>http://VPS_IP:8080</code>，用面板账号登录本程序。</li>
+          <li>在「概览」里填面板地址/邮箱/密码 → 登录并获取订阅。</li>
+          <li>在「链式代理」选择入口与出口，保存并应用。</li>
+          <li>在「代理入口」设置端口与账号密码，然后在本地用该代理访问国外站点。</li>
+        </ol>
+        <h3>验证</h3>
+        <pre class="code">curl -x http://用户名:密码@VPS_IP:7890 https://ipinfo.io/json</pre>
+        <h3>注意事项</h3>
+        <ul class="steps">
+          <li>订阅是账号绑定的，VPS 上刷新即可；节点失效时刷新订阅重新拉取。</li>
+          <li>链式代理的第一个入口直接连接，因此入口节点必须能在当前网络直连。</li>
+          <li>需要开机自启请用 systemd 单元（见 deploy/flapp-web.service）。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+</div>
+<pre id="toast" class="toast hidden"></pre>
+<script src="app.js"></script>
+</body>
+</html>
+

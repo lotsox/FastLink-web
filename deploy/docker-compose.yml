@@ -1,0 +1,13 @@
+services:
+  flapp-web:
+    build: .
+    image: flapp-web:latest
+    container_name: flapp-web
+    restart: unless-stopped
+    ports:
+      - "8080:8080"   # Web 管理端
+      - "7890:7890"   # 代理入口（HTTP/SOCKS5 混合，带鉴权）
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai

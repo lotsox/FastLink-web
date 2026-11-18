@@ -1,0 +1,15 @@
+[Unit]
+Description=Flapp Web - 机场订阅代理网关
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/flapp
+ExecStart=/opt/flapp/bin/flapp-web -addr 0.0.0.0:8080 -data /opt/flapp/data
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
