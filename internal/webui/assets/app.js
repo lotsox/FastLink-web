@@ -210,9 +210,12 @@ function renderNodes() {
     const d = delays[n.name];
     const dtxt = d === undefined ? "—" : (d > 0 ? d + " ms" : "失败");
     const dcls = d === undefined ? "" : (d > 0 ? (d < 500 ? " ok" : " warn") : " bad");
+    const isA = (STATE.routes || {}).a && STATE.routes.a.now === n.name;
+    const isB = (STATE.chain || {}).auto_entry && (STATE.routes || {}).b && STATE.routes.b.entry_now === n.name;
+    const tag = isA ? ' <span class="tag">A口</span>' : (isB ? ' <span class="tag">B入口</span>' : "");
     return `
       <tr data-name="${escAttr(n.name)}">
-        <td>${esc(n.name)}${STATE.best_node === n.name ? ' <span class="tag">最快</span>' : ""}</td>
+        <td>${esc(n.name)}${tag}</td>
         <td><span class="tag">${esc(n.type)}</span></td>
         <td class="mono">${esc(n.server)}:${n.port}</td>
         <td class="delay${dcls}" data-delay="${escAttr(n.name)}">${dtxt}</td>
