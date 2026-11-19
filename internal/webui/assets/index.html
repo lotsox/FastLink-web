@@ -160,6 +160,10 @@
         <h2>链式代理（前置 → 落地）</h2>
         <p class="muted">流量路径：你 → 入口节点 1 → 入口节点 2 → … → 出口节点 → 目标网站。<br>
         不选入口时，直接使用出口节点。内核使用 mihomo 的 <code>dialer-proxy</code> 逐级串联，支持 UDP。</p>
+        <div class="row" style="margin-bottom:10px">
+          <label class="inline"><input type="checkbox" id="autoEntry"> 入口自动选最低延迟节点（动态）</label>
+          <span class="muted" id="autoEntryHint">勾选后第一跳由测速结果实时决定，出口仍是你选的节点</span>
+        </div>
         <div class="chain-grid">
           <div>
             <label>入口节点（按顺序，可多选）</label>

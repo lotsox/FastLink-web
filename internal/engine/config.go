@@ -53,8 +53,35 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 	groupItems := make([]string, 0, len(nodes)+2)
 	groupItems = append(groupItems, names...)
 
+	// A 口 / 链式自动入口的候选：排除自建 http/socks5 节点（它们通常必须经中转，直接当第一跳会自环或失败）
+	bestNames := make([]string, 0, len(names))
+	for _, n := range nodes {
+		switch strings.ToLower(n.Type) {
+		case "http", "socks5", "socks":
+			continue
+		}
+		bestNames = append(bestNames, n.Name)
+	}
+	sort.Strings(bestNames)
+	if len(bestNames) == 0 {
+		bestNames = names
+	}
+
 	chainName := ""
-	if exit != "" && len(entries) > 0 {
+	switch {
+	case exit != "" && cfg.ChainAutoEntry:
+		// 链式第一跳走 BEST 组：mihomo 每次拨号都取当前延迟最低的节点
+		if _, ok := byName[exit]; !ok {
+			return nil, fmt.Errorf("出口节点不存在: %s", exit)
+		}
+		tag := "CHAIN 自动最快 → " + shortName(exit)
+		final := deepCopy(byName[exit].Raw)
+		final["name"] = tag
+		final["dialer-proxy"] = "BEST"
+		proxies = append(proxies, final)
+		groupItems = append([]string{tag}, groupItems...)
+		chainName = tag
+	case exit != "" && len(entries) > 0:
 		for _, e := range entries {
 			if _, ok := byName[e]; !ok {
 				return nil, fmt.Errorf("入口节点不存在: %s", e)
@@ -85,7 +112,7 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 		proxies = append(proxies, chainProxies...)
 		groupItems = append([]string{tag}, groupItems...)
 		chainName = tag
-	} else if exit != "" {
+	case exit != "":
 		if _, ok := byName[exit]; !ok {
 			return nil, fmt.Errorf("出口节点不存在: %s", exit)
 		}
@@ -99,13 +126,13 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 			"proxies": dedupe(groupItems),
 		},
 		{
-			// A 口用这个组：url-test 持续测速，自动落到延迟最低的节点
+			// A 口 / 链式自动入口用这个组：url-test 持续测速，自动落到延迟最低的节点
 			"name":      "BEST",
 			"type":      "url-test",
 			"url":       SpeedTestURL,
 			"interval":  300,
 			"tolerance": 50,
-			"proxies":   names,
+			"proxies":   bestNames,
 		},
 		{
 			"name":      "AUTO",

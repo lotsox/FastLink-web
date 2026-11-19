@@ -534,3 +534,48 @@ state.delays:  73 项；best=新加坡-08
 host-only 保存: {"message":"已保存"}，内核 pid 前后一致（342554）
 UI 静态检查:    73 个 $("#id") 全部存在（entryAAddr / thDelay / inHost / data-copy 均在）
 ```
+
+## 18. 链式自动入口（2026-11-19 10:15）
+
+### 18.1 实现
+
+`dialer-proxy` 指向 **组名** 而不是固定节点：
+
+```yaml
+proxies:
+  - name: "CHAIN 自动最快 → clean"
+    type: http
+    server: <clean>
+    port: 5001
+    username: <...>
+    password: <...>
+    dialer-proxy: BEST        # BEST = url-test 组，每 300s 重测
+proxy-groups:
+  - {name: BEST, type: url-test, url: ".../generate_204", interval: 300, tolerance: 50, proxies: [72 个机场节点]}
+```
+
+- mihomo 实测接受组名作为 `dialer-proxy`，内核正常启动；
+- 每次新连接拨号时取 BEST 当前节点，已建立的连接不迁移；
+- **BEST 组排除 http/socks5 类型节点**：`clean` 这类自建落地必须经中转，放进 BEST 会自环或全失败（实测 BEST 成员 72，`hasClean=False`）；
+- 配置新增 `chain_auto_entry`；`/api/chain` 接受 `auto_entry`；`/api/state.chain.auto_entry`；
+- `routes.b` 在自动模式下额外给 `entry_now`（= BEST 当前节点），首页卡片显示「自动最快 X → clean」。
+
+### 18.2 实测（VPS）
+
+| 模式 | chain | A 当前节点 | B 第一跳 | A 出口 | B 出口 |
+|---|---|---|---|---|---|
+| 自动 | `CHAIN 自动最快 → clean` | 日本-01 (100ms) | 日本-01 | JP | US |
+| 固定 | `CHAIN 香港-01 → clean` | — | 香港-01 | — | US |
+| 再切自动 | `CHAIN 自动最快 → clean` | — | 日本-07（重启后 BEST 重选） | — | US |
+
+B 口在 `clean` 单独不可用（503）的前提下持续返回 200，证明流量确实经过了自动选出的第一跳。
+
+### 18.3 二阶影响
+
+| 影响 | 处理 |
+|---|---|
+| 自建节点被选为第一跳 → 自环 | BEST 组按类型排除 http/socks5（实测 72/73） |
+| 切换自动/固定会重启内核，两口中瞬断 | 属预期（配置变化）；仅切链式时发生，改地址不会 |
+| 已建连接不跟随 BEST 变化 | 文档写明：新连接生效；需要立即切换可点「保存并应用」重启 |
+| 自动入口时仍提示「自建出口需选入口」 | 提示条件加上 `!auto_entry`，已修 |
+| 出口节点若本身是 http 类型 | 不进 BEST，只作为出口使用，符合预期 |

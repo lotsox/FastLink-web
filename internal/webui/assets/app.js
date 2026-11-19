@@ -93,7 +93,14 @@ function renderEntry() {
   const pa = i.port || 7890;
   const pb = i.port_b || (pa + 1);
   const aNode = a.now ? `${a.now}${a.delay > 0 ? " · " + a.delay + "ms" : ""}` : "内核未运行 / 未选到节点";
-  const bNode = b.now ? b.now : "内核未运行 / 未选到链路";
+  let bNode;
+  if (!b.now) {
+    bNode = "内核未运行 / 未选到链路";
+  } else if ((STATE.chain || {}).auto_entry) {
+    bNode = `自动最快 ${b.entry_now || "…"} → ${(STATE.chain || {}).exit || ""}`;
+  } else {
+    bNode = b.now;
+  }
   $("#entryANode").textContent = `当前：${aNode}`;
   $("#entryBNode").textContent = `当前：${bNode}`;
   $("#entryAAddr").textContent = entryURL(pa);
@@ -281,12 +288,27 @@ function renderChain() {
     `<option value="${escAttr(n)}" ${(chain.entry || []).includes(n) ? "selected" : ""}>${esc(n)}</option>`).join("");
   $("#exitSelect").innerHTML = names.map((n) =>
     `<option value="${escAttr(n)}" ${chain.exit === n ? "selected" : ""}>${esc(n)}</option>`).join("");
+  const auto = !!chain.auto_entry;
+  const cb = $("#autoEntry");
+  if (cb) cb.checked = auto;
+  const sel = $("#entrySelect");
+  if (sel) { sel.disabled = auto; sel.style.opacity = auto ? "0.45" : "1"; }
+  const hint = $("#autoEntryHint");
+  if (hint) {
+    const now = ((STATE.routes || {}).b || {}).entry_now;
+    hint.textContent = auto
+      ? `当前自动入口：${now || "测速中…"}；出口：${chain.exit || "—"}`
+      : "勾选后第一跳由测速结果实时决定，出口仍是你选的节点";
+  }
 }
 
+$("#autoEntry").addEventListener("change", renderChain);
+
 $("#saveChain").addEventListener("click", async () => {
-  const entries = Array.from($("#entrySelect").selectedOptions).map((o) => o.value);
+  const auto = $("#autoEntry").checked;
+  const entries = auto ? [] : Array.from($("#entrySelect").selectedOptions).map((o) => o.value);
   const exit = $("#exitSelect").value;
-  const r = await api("/api/chain", { body: { exit, entries } });
+  const r = await api("/api/chain", { body: { exit, entries, auto_entry: auto } });
   $("#chainMsg").textContent = r.ok ? r.message : (r.error || "保存失败");
   if (r.ok) { await refreshState(); toast(r.message); }
 });

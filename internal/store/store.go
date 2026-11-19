@@ -68,6 +68,8 @@ type Config struct {
 	// 线路与链式
 	ExitNode   string   `json:"exit_node"`
 	EntryNodes []string `json:"entry_nodes"`
+	// ChainAutoEntry 为 true 时链式第一跳不用固定入口，而是走 BEST 组（自动最低延迟）
+	ChainAutoEntry bool `json:"chain_auto_entry"`
 
 	// 内核
 	CorePath  string `json:"core_path"`

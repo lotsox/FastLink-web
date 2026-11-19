@@ -228,8 +228,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"account": c.Account,
 		"nodes":   briefs,
 		"chain": map[string]interface{}{
-			"exit":  c.ExitNode,
-			"entry": c.EntryNodes,
+			"exit":       c.ExitNode,
+			"entry":      c.EntryNodes,
+			"auto_entry": c.ChainAutoEntry,
 		},
 		"inbound": map[string]interface{}{
 			"listen":     c.ListenAddr,
@@ -514,8 +515,9 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Exit    string   `json:"exit"`
-		Entries []string `json:"entries"`
+		Exit      string   `json:"exit"`
+		Entries   []string `json:"entries"`
+		AutoEntry bool     `json:"auto_entry"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
@@ -530,6 +532,9 @@ func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "出口节点不存在"})
 		return
 	}
+	if in.AutoEntry {
+		in.Entries = nil // 自动入口时忽略固定入口
+	}
 	for _, e := range in.Entries {
 		if !exists[e] {
 			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "入口节点不存在: " + e})
@@ -542,6 +547,7 @@ func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfg.ExitNode = in.Exit
 	s.cfg.EntryNodes = in.Entries
+	s.cfg.ChainAutoEntry = in.AutoEntry && in.Exit != ""
 	_ = store.Save()
 	res, err := engine.BuildConfig(s.cfg, s.cfg.Nodes, s.cfg.EntryNodes, s.cfg.ExitNode)
 	if err != nil {
@@ -557,7 +563,7 @@ func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 自建节点（http/socks5）通常只放行机场中转 IP，单独当出口一般不通
-	if len(in.Entries) == 0 && in.Exit != "" {
+	if !s.cfg.ChainAutoEntry && len(in.Entries) == 0 && in.Exit != "" {
 		for _, n := range s.cfg.Nodes {
 			if n.Name != in.Exit {
 				continue
@@ -1243,6 +1249,14 @@ func (s *Server) routeInfo(delays map[string]int) map[string]interface{} {
 	}
 	out["a"] = get("BEST")
 	out["b"] = get("PROXY")
+	if s.cfg.ChainAutoEntry {
+		if b, ok := out["b"].(map[string]interface{}); ok {
+			if g, ok2 := proxies["BEST"].(map[string]interface{}); ok2 {
+				now, _ := g["now"].(string)
+				b["entry_now"] = now
+			}
+		}
+	}
 	return out
 }
 
