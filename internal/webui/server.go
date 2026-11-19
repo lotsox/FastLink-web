@@ -1404,6 +1404,9 @@ type HealthResult struct {
 // maybeRelogin 刷新失败且已保存账号密码时，重登面板换新 token。
 // 冷却 6 小时：面板风控对频繁重登敏感，宁可晚一点恢复。
 func (s *Server) maybeRelogin() bool {
+	if !s.cfg.PanelAutoRelogin {
+		return false // 默认关闭：后台重登是触发面板风控的主要动作，只在用户手动点登录时打一次
+	}
 	if s.cfg.PanelEmail == "" || s.cfg.PanelSecret == "" || s.cfg.PanelBase == "" {
 		return false
 	}

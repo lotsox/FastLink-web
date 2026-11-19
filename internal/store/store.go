@@ -44,17 +44,18 @@ type Config struct {
 	AdminPass string `json:"admin_hash"`
 
 	// 面板（XBoard / V2Board）
-	PanelBase       string   `json:"panel_base"`
-	PanelExtra      []string `json:"panel_extra_domains"`
-	PanelEmail      string   `json:"panel_email"`
-	PanelToken      string   `json:"panel_token"`
-	PanelSecret     string   `json:"panel_secret"` // 登录 password，用于自动重新登录
-	SubURL          string   `json:"subscribe_url"`
-	SubRefreshHours int      `json:"sub_refresh_hours"`
-	APIPrefix       string   `json:"api_prefix"`
-	HealthMinutes   int      `json:"health_minutes"`
-	SubUA           string   `json:"sub_ua"`
-	FetchProxy      string   `json:"fetch_proxy"` // 拉取订阅时使用的上游代理（可选）
+	PanelBase        string   `json:"panel_base"`
+	PanelExtra       []string `json:"panel_extra_domains"`
+	PanelEmail       string   `json:"panel_email"`
+	PanelToken       string   `json:"panel_token"`
+	PanelSecret      string   `json:"panel_secret"`       // 登录口令；仅手动登录时使用
+	PanelAutoRelogin bool     `json:"panel_auto_relogin"` // 是否允许后台自动重登面板（默认关闭，避免触发风控）
+	SubURL           string   `json:"subscribe_url"`
+	SubRefreshHours  int      `json:"sub_refresh_hours"`
+	APIPrefix        string   `json:"api_prefix"`
+	HealthMinutes    int      `json:"health_minutes"`
+	SubUA            string   `json:"sub_ua"`
+	FetchProxy       string   `json:"fetch_proxy"` // 拉取订阅时使用的上游代理（可选）
 
 	// 代理入口
 	ListenAddr   string `json:"listen_addr"`
