@@ -122,3 +122,15 @@ summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 
 #panelMsg { display: block; white-space: pre-line; margin-top: 8px; line-height: 1.55; }
 
+
+/* 对外入口卡片 */
+.entry-card .entry-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px dashed var(--line); }
+.entry-card .entry-row:last-of-type { border-bottom: none; }
+.entry-badge { width: 26px; height: 26px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; flex: none; }
+.entry-badge.a { background: #173a2a; color: #68e0a3; border: 1px solid #26573f; }
+.entry-badge.b { background: #1b2c46; color: #7fb4ff; border: 1px solid #2a4470; }
+.entry-main { min-width: 160px; }
+.entry-main b { font-size: 13px; }
+.entry-addr { flex: 1; font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #cfe0f5; background: #0f1620; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: #fff; }

@@ -58,6 +58,7 @@ type Config struct {
 
 	// 代理入口
 	ListenAddr   string `json:"listen_addr"`
+	PublicHost   string `json:"public_host"`   // 对外展示用的地址（域名或公网 IP），留空则用浏览器地址
 	ListenPort   int    `json:"listen_port"`   // A 口：自动选择最低延迟节点
 	ListenPortB  int    `json:"listen_port_b"` // B 口：链式代理（用户自定义）
 	SpeedMinutes int    `json:"speed_minutes"` // 自动测速间隔（分钟，0=关闭）

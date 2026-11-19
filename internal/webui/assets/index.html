@@ -35,6 +35,31 @@
   <main>
     <section id="tab-overview" class="tab active">
       <div class="grid">
+        <div class="card entry-card" style="grid-column:1/-1">
+          <h2>对外入口 <span class="muted" style="font-weight:400;font-size:12px">两个端口都能直接用，HTTP / SOCKS5 通用</span></h2>
+          <div class="entry-row">
+            <span class="entry-badge a">A</span>
+            <div class="entry-main">
+              <b>自动最低延迟</b>
+              <div class="muted" id="entryANode">—</div>
+            </div>
+            <code class="entry-addr" id="entryAAddr">—</code>
+            <button class="mini" data-copy="a">复制</button>
+          </div>
+          <div class="entry-row">
+            <span class="entry-badge b">B</span>
+            <div class="entry-main">
+              <b>链式代理</b>
+              <div class="muted" id="entryBNode">—</div>
+            </div>
+            <code class="entry-addr" id="entryBAddr">—</code>
+            <button class="mini" data-copy="b">复制</button>
+          </div>
+          <div class="row" style="margin-top:10px">
+            <button class="ghost mini" id="togglePass">显示密码</button>
+            <span class="muted" id="entryHint"></span>
+          </div>
+        </div>
         <div class="card">
           <h2>账号</h2>
           <div id="accountBox" class="kv"></div>
@@ -124,7 +149,7 @@
           <span class="muted" id="nodeMsg"></span>
         </div>
         <div class="table-wrap"><table id="nodeTable">
-          <thead><tr><th>名称</th><th>类型</th><th>服务器</th><th>延迟</th><th>操作</th></tr></thead>
+          <thead><tr><th>名称</th><th>类型</th><th>服务器</th><th class="sortable" id="thDelay" title="点击按延迟排序（升序 / 降序 / 取消）">延迟 <span id="delayArrow"></span></th><th>操作</th></tr></thead>
           <tbody></tbody>
         </table></div>
       </div>
@@ -159,6 +184,7 @@
           <b>A 口</b> = 自动最低延迟节点（内核持续测速、自动切换）；<b>B 口</b> = 链式代理（入口 → 出口，在「链式代理」页自定义）。</p>
         <div class="form-row">
           <label>监听地址<input id="inListen" value="0.0.0.0"></label>
+          <label>对外地址（留空=当前访问地址）<input id="inHost" placeholder="vps.example.com 或 公网 IP"></label>
           <label>A 口（最低延迟）<input id="inPort" type="number" value="7890"></label>
           <label>B 口（链式）<input id="inPortB" type="number" value="7891"></label>
           <label>用户名<input id="inUser"></label>

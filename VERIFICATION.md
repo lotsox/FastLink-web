@@ -497,3 +497,40 @@ UI：`inPortB` 与「全部测速」按钮已上线，served HTML/JS 的 60 个 
 - 内部仍以分钟存储（`speed_minutes`），负数表示关闭；`/api/state` 同时返回 `speed_minutes` 与 `speed_hours`；
 - VPS 已设为 **4 小时**：`speed_minutes=240`、`speed_hours=4`，配置已落盘（重启保持）；
 - 启动即测速仍然保留：服务起来后内核就绪即跑一次，`best_node`/`delays` 立即有值。
+
+## 17. 入口可见化 + 延迟排序（2026-11-19 08:40）
+
+### 17.1 新增
+
+| 能力 | 实现 |
+|---|---|
+| 「对外入口」卡片 | 概览顶部整行卡片，A/B 两行：当前节点/链路 + ms、完整代理串、复制按钮、密码打码/显示切换 |
+| 数据来源 | `/api/state` 新增 `routes`（`a.group/now/delay`、`b.group/now`）与 `inbound.host`；`host` 留空时前端用浏览器地址 |
+| 对外地址 | 配置新增 `public_host`，「代理入口」页可填域名/IP；**只改这一项不会重启内核** |
+| 延迟排序 | 点「延迟」表头循环：升序 → 降序 → 原序（↑/↓ 指示）；未测/失败永远排最后 |
+
+### 17.2 二阶影响与处理（改动前推演，均已落地）
+
+| 影响 | 处理 |
+|---|---|
+| 15 秒轮询会把正在输入的表单冲掉 | 新增 `setVal()`：`document.activeElement` 是目标输入框时跳过赋值 |
+| 只改「对外地址」却重启内核，两个口瞬断 | `handleInbound` 比较新旧配置，仅监听/端口/鉴权变化才 `restart()`（实测 pid 不变） |
+| 排序结果被刷新重置 | 排序方向存 `SORT_DIR`（模块级），`renderNodes` 重新排序；每次全量重排只影响展示 |
+| 未测节点排序错乱 | 延迟为 `undefined/<=0` 一律排最后，两段内按名称稳定排序 |
+| 表格重排导致滚动跳回顶部 | 重绘前记录 `.table-wrap.scrollTop`，重绘后还原 |
+| 明文 HTTP 下 `navigator.clipboard` 不可用 | 复制失败自动降级到 `textarea + execCommand` |
+| 卡片暴露密码 | 默认打码（`••••••`），「显示密码」显式切换；复制始终给真实串 |
+| 两个入口两套配置来源 | 卡片只读展示，编辑仍集中在「代理入口」页，避免双写冲突 |
+| 每 15 秒 state 轮询多一次内核查询 | `routeInfo()` 用 2 秒超时，内核不在时直接返回空，不阻塞页面 |
+| 新增第二个对外端口 | 防火墙/安全组需要同时放行 7890 与 7891；共用同一组账号密码 |
+
+### 17.3 实测（VPS）
+
+```
+state.inbound: host=''  A=7890  B=7891
+state.routes:  a={group:BEST,  now:新加坡-08, delay:71}
+               b={group:PROXY, now:CHAIN 香港-01 → clean}
+state.delays:  73 项；best=新加坡-08
+host-only 保存: {"message":"已保存"}，内核 pid 前后一致（342554）
+UI 静态检查:    73 个 $("#id") 全部存在（entryAAddr / thDelay / inHost / data-copy 均在）
+```

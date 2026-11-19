@@ -214,6 +214,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(nodeNames)
 	st := s.eng.Status()
 	delays, bestNode, speedAt := s.speedState()
+	routes := s.routeInfo(delays)
 	writeJSON(w, 200, map[string]interface{}{
 		"ok":         true,
 		"admin_user": c.AdminUser,
@@ -232,6 +233,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		},
 		"inbound": map[string]interface{}{
 			"listen":     c.ListenAddr,
+			"host":       c.PublicHost,
 			"port":       c.ListenPort,
 			"port_b":     portB(c),
 			"user":       c.AuthUser,
@@ -240,6 +242,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			"endpoint_a": fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
 			"endpoint_b": fmt.Sprintf("%s:%d", c.ListenAddr, portB(c)),
 		},
+		"routes": routes,
 		"engine": map[string]interface{}{
 			"status": st,
 			"api":    c.APIAddr,
@@ -572,6 +575,7 @@ func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Listen string `json:"listen"`
+		Host   string `json:"host"`
 		Port   int    `json:"port"`
 		PortB  int    `json:"port_b"`
 		User   string `json:"user"`
@@ -603,11 +607,15 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "账号/password不能为空"})
 		return
 	}
+	// 只有影响监听/鉴权的字段变了才重启内核；只改「对外地址」不该打断连接
+	needRestart := s.cfg.ListenAddr != in.Listen || s.cfg.ListenPort != in.Port ||
+		s.cfg.ListenPortB != in.PortB || s.cfg.AuthUser != in.User || s.cfg.AuthPass != in.Pass
 	s.cfg.ListenAddr, s.cfg.ListenPort, s.cfg.ListenPortB = in.Listen, in.Port, in.PortB
+	s.cfg.PublicHost = strings.TrimSpace(in.Host)
 	s.cfg.AuthUser, s.cfg.AuthPass = in.User, in.Pass
 	_ = store.Save()
 	msg := "已保存"
-	if s.eng.Status().Running {
+	if needRestart && s.eng.Status().Running {
 		if err := s.restart(); err != nil {
 			msg = "已保存，但重启内核失败: " + err.Error()
 		} else {
@@ -1210,6 +1218,32 @@ func (s *Server) handleSpeedAuto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "hours": in.Hours})
+}
+
+// routeInfo 返回两个入口当前实际走的节点/链路（首页「对外入口」卡片用）
+func (s *Server) routeInfo(delays map[string]int) map[string]interface{} {
+	out := map[string]interface{}{
+		"a": map[string]interface{}{"group": "BEST", "now": "", "delay": 0},
+		"b": map[string]interface{}{"group": "PROXY", "now": "", "delay": 0},
+	}
+	if !s.eng.Status().Running {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	raw, err := s.eng.Proxies(ctx)
+	if err != nil {
+		return out
+	}
+	proxies, _ := raw["proxies"].(map[string]interface{})
+	get := func(group string) map[string]interface{} {
+		g, _ := proxies[group].(map[string]interface{})
+		now, _ := g["now"].(string)
+		return map[string]interface{}{"group": group, "now": now, "delay": delays[now]}
+	}
+	out["a"] = get("BEST")
+	out["b"] = get("PROXY")
+	return out
 }
 
 // speedState 返回测速结果的副本

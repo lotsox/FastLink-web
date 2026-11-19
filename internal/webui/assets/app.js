@@ -70,10 +70,63 @@ async function refreshState() {
   if (!s.ok) return;
   STATE = s;
   // 单个渲染块出错不应让整页空白（例如某个元素缺失）
-  for (const fn of [renderOverview, renderNodes, renderChain, renderInbound]) {
+  for (const fn of [renderEntry, renderOverview, renderNodes, renderChain, renderInbound]) {
     try { fn(); } catch (e) { console.error("render failed:", e); }
   }
 }
+
+// ---------- 对外入口卡片 ----------
+let SHOW_PASS = false;
+function entryHost() {
+  const i = STATE.inbound || {};
+  return (i.host || "").trim() || location.hostname || "VPS_IP";
+}
+function entryURL(port, withRealPass) {
+  const i = STATE.inbound || {};
+  const pw = (withRealPass || SHOW_PASS) ? i.password : "••••••";
+  return `http://${i.user}:${pw}@${entryHost()}:${port}`;
+}
+function renderEntry() {
+  const i = STATE.inbound || {};
+  const r = STATE.routes || {};
+  const a = r.a || {}, b = r.b || {};
+  const pa = i.port || 7890;
+  const pb = i.port_b || (pa + 1);
+  const aNode = a.now ? `${a.now}${a.delay > 0 ? " · " + a.delay + "ms" : ""}` : "内核未运行 / 未选到节点";
+  const bNode = b.now ? b.now : "内核未运行 / 未选到链路";
+  $("#entryANode").textContent = `当前：${aNode}`;
+  $("#entryBNode").textContent = `当前：${bNode}`;
+  $("#entryAAddr").textContent = entryURL(pa);
+  $("#entryBAddr").textContent = entryURL(pb);
+  $("#entryHint").textContent = `地址取自${(i.host || "").trim() ? "「对外地址」设置" : "当前浏览器地址"}，可在「代理入口」页改成域名`;
+}
+
+$("#togglePass").addEventListener("click", () => {
+  SHOW_PASS = !SHOW_PASS;
+  $("#togglePass").textContent = SHOW_PASS ? "隐藏密码" : "显示密码";
+  renderEntry();
+});
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-copy]");
+  if (!btn) return;
+  const i = STATE.inbound || {};
+  const port = btn.dataset.copy === "a" ? (i.port || 7890) : (i.port_b || (i.port || 7890) + 1);
+  const text = entryURL(port, true);
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("已复制 " + (btn.dataset.copy === "a" ? "A" : "B") + " 口地址");
+  } catch (err) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); toast("已复制"); } catch (e2) { toast("复制失败，请手动选中", true); }
+    ta.remove();
+  }
+});
 
 function renderOverview() {
   const a = STATE.account || {};
@@ -109,10 +162,10 @@ function renderOverview() {
     <div><span>监听</span><b class="mono">${esc(STATE.inbound.endpoint)}</b></div>
     <div><span>鉴权</span><b class="mono">${esc(STATE.inbound.user)}:***</b></div>`;
   const ar = STATE.auto_refresh || {};
-  $("#subAuto").value = ar.hours || 0;
+  setVal("#subAuto", ar.hours || 0);
   $("#autoMsg").textContent = ar.message || "";
-  $("#panelBase").value = (STATE.panel && STATE.panel.base) || "";
-  $("#apiPrefix").value = STATE.api_prefix || "/api/v1";
+  setVal("#panelBase", (STATE.panel && STATE.panel.base) || "");
+  setVal("#apiPrefix", STATE.api_prefix || "/api/v1");
   const h = STATE.health || {};
   const hl = $("#healthLine");
   if (hl) hl.textContent = h.checked_at
@@ -123,13 +176,29 @@ function renderOverview() {
   $("#panelEmail").value = (STATE.panel && STATE.panel.email) || "";
 }
 
+let SORT_DIR = 0; // 0=原始顺序，1=延迟升序，-1=延迟降序
+function delayOf(name) {
+  const d = (STATE.delays || {})[name];
+  return (d === undefined || d <= 0) ? null : d;
+}
 function renderNodes() {
   const kw = ($("#nodeSearch").value || "").toLowerCase();
   const delays = STATE.delays || {};
   const sh = $("#speedHours");
-  if (sh && STATE.speed_hours !== undefined) sh.value = STATE.speed_hours;
-  const rows = (STATE.nodes || []).filter((n) =>
+  if (sh && STATE.speed_hours !== undefined && document.activeElement !== sh) sh.value = STATE.speed_hours;
+  let rows = (STATE.nodes || []).filter((n) =>
     !kw || n.name.toLowerCase().includes(kw) || (n.server || "").toLowerCase().includes(kw));
+  if (SORT_DIR !== 0) {
+    rows = rows.slice().sort((x, y) => {
+      const dx = delayOf(x.name), dy = delayOf(y.name);
+      if (dx === null && dy === null) return x.name.localeCompare(y.name);
+      if (dx === null) return 1;   // 未测/失败的永远排最后
+      if (dy === null) return -1;
+      return SORT_DIR === 1 ? dx - dy : dy - dx;
+    });
+  }
+  const wrap = document.querySelector(".table-wrap");
+  const top = wrap ? wrap.scrollTop : 0;
   $("#nodeTable tbody").innerHTML = rows.map((n) => {
     const d = delays[n.name];
     const dtxt = d === undefined ? "—" : (d > 0 ? d + " ms" : "失败");
@@ -147,7 +216,15 @@ function renderNodes() {
         </td>
       </tr>`;
   }).join("");
+  if (wrap) wrap.scrollTop = top;
+  const arrow = $("#delayArrow");
+  if (arrow) arrow.textContent = SORT_DIR === 1 ? "↑" : (SORT_DIR === -1 ? "↓" : "");
 }
+
+$("#thDelay").addEventListener("click", () => {
+  SORT_DIR = SORT_DIR === 1 ? -1 : (SORT_DIR === -1 ? 0 : 1);
+  renderNodes();
+});
 
 $("#nodeTable").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
@@ -216,14 +293,15 @@ $("#saveChain").addEventListener("click", async () => {
 
 function renderInbound() {
   const i = STATE.inbound || {};
-  const host = i.listen === "0.0.0.0" ? "VPS_IP" : (i.listen || "VPS_IP");
+  const host = entryHost();
   const pa = i.port || 7890;
   const pb = i.port_b || (pa + 1);
-  $("#inListen").value = i.listen || "0.0.0.0";
-  $("#inPort").value = pa;
-  $("#inPortB").value = pb;
-  $("#inUser").value = i.user || "";
-  $("#inPass").value = i.password || "";
+  setVal("#inListen", i.listen || "0.0.0.0");
+  setVal("#inHost", (i.host || "").trim());
+  setVal("#inPort", pa);
+  setVal("#inPortB", pb);
+  setVal("#inUser", i.user || "");
+  setVal("#inPass", i.password || "");
   $("#usageBox").textContent =
 `# A 口 ${pa}：自动选择延迟最低的节点（内核 url-test 持续测速，自动切换）
 curl -x http://${i.user}:${i.password}@${host}:${pa} https://ipinfo.io/json
@@ -241,6 +319,7 @@ $("#saveInbound").addEventListener("click", async () => {
   const r = await api("/api/inbound", {
     body: {
       listen: $("#inListen").value,
+      host: $("#inHost").value,
       port: Number($("#inPort").value),
       port_b: Number($("#inPortB").value),
       user: $("#inUser").value, password: $("#inPass").value,
@@ -359,6 +438,12 @@ async function loadLogs() {
 }
 $("#reloadLogs").addEventListener("click", loadLogs);
 
+function setVal(sel, v) {
+  const el = document.querySelector(sel);
+  // 正在编辑的输入框不覆盖，避免 15 秒轮询把用户输入冲掉
+  if (el && document.activeElement !== el) el.value = v;
+}
+
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -372,7 +457,7 @@ function escAttr(s) { return esc(s); }
   } catch (e) { showLogin(); }
   setInterval(async () => {
     if (!$("#app").classList.contains("hidden")) {
-      try { const s = await api("/api/state"); if (s.ok) { STATE = s; renderOverview(); } } catch (e) {}
+      try { const s = await api("/api/state"); if (s.ok) { STATE = s; try { renderEntry(); renderOverview(); } catch (e) {} } } catch (e) {}
     }
   }, 15000);
 })();
