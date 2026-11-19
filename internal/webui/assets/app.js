@@ -101,6 +101,7 @@ function renderEntry() {
   } else {
     bNode = b.now;
   }
+  if (b.delay > 0) bNode += ` · ${b.delay}ms`;
   $("#entryANode").textContent = `当前：${aNode}`;
   $("#entryBNode").textContent = `当前：${bNode}`;
   $("#entryAAddr").textContent = entryURL(pa);
@@ -159,28 +160,47 @@ function renderOverview() {
     <div><span>错误</span><b>${esc(e.last_error || "—")}</b></div>`;
   $("#engineDot").className = "dot " + (e.running ? "on" : "off");
 
+  // —— 当前出口：A/B 两个端口各一行，含各自延迟 ——
   const chain = STATE.chain || {};
-  let path = "（未选择）";
+  const routes = STATE.routes || {};
+  const ra = routes.a || {}, rb = routes.b || {};
+  const hA = STATE.health_a || {}, hB = STATE.health_b || (STATE.health || {});
+  const i = STATE.inbound || {};
+  const epA = (i.host || location.hostname || "VPS_IP") + ":" + (i.port || 7890);
+  const epB = (i.host || location.hostname || "VPS_IP") + ":" + (i.port_b || 7891);
+  let pathB = "（未选择）";
   if (chain.exit) {
-    path = [...(chain.entry || []), chain.exit].map(esc).join(" → ");
+    pathB = chain.auto_entry
+      ? `自动最快 ${rb.entry_now || "…"} → ${chain.exit}`
+      : [...(chain.entry || []), chain.exit].join(" → ");
   }
+  const delayText = (h, routeDelay, routeNow) => {
+    if (h && h.checked_at && h.target === routeNow) return h.ok ? `${h.delay} ms` : `异常：${h.error || "未知"}`;
+    if (routeDelay > 0) return `${routeDelay} ms（测速值）`;
+    return "尚未检查";
+  };
   $("#exitBox").innerHTML = `
-    <div><span>路径</span><b>${path}</b></div>
-    <div><span>监听</span><b class="mono">${esc(STATE.inbound.endpoint)}</b></div>
-    <div><span>鉴权</span><b class="mono">${esc(STATE.inbound.user)}:***</b></div>`;
+    <div><span>A 口 · 最低延迟</span><b>${esc(ra.now || "—")}${ra.delay > 0 ? " · " + ra.delay + "ms" : ""}</b></div>
+    <div><span>监听</span><b class="mono">${esc(epA)}</b></div>
+    <div><span>延迟</span><b>${esc(delayText(hA, ra.delay, ra.now))}</b></div>
+    <div><span>B 口 · 链式</span><b>${esc(pathB)}</b></div>
+    <div><span>监听</span><b class="mono">${esc(epB)}</b></div>
+    <div><span>延迟</span><b>${esc(delayText(hB, rb.delay, rb.now))}</b></div>
+    <div><span>鉴权</span><b class="mono">${esc(i.user || "")}:***</b></div>`;
   const ar = STATE.auto_refresh || {};
   setVal("#subAuto", ar.hours || 0);
   $("#autoMsg").textContent = ar.message || "";
   setVal("#panelBase", (STATE.panel && STATE.panel.base) || "");
   setVal("#apiPrefix", STATE.api_prefix || "/api/v1");
-  const h = STATE.health || {};
+  const parts = [];
+  parts.push(hA.checked_at ? (hA.ok ? `A 口 ${hA.delay}ms（${hA.target}）` : `A 口异常：${hA.error}`) : "A 口未检查");
+  parts.push(hB.checked_at ? (hB.ok ? `B 口 ${hB.delay}ms（${hB.target}）` : `B 口异常：${hB.error}`) : "B 口未检查");
   const hl = $("#healthLine");
-  if (hl) hl.textContent = h.checked_at
-    ? (h.ok ? `正常 ${h.delay}ms（${h.target}）` : `异常：${h.error || "未知"}（${h.target || "-"}）`)
-    : "尚未检查";
-  const hb = $("#healthLine");
-  hb.className = h.checked_at ? (h.ok ? "ok" : "bad") : "";
-  $("#panelEmail").value = (STATE.panel && STATE.panel.email) || "";
+  if (hl) {
+    hl.textContent = parts.join(" · ");
+    hl.className = (hA.ok && hB.ok) ? "ok" : (hA.checked_at || hB.checked_at ? "bad" : "muted");
+  }
+  setVal("#panelEmail", (STATE.panel && STATE.panel.email) || "");
 }
 
 let SORT_DIR = 0; // 0=原始顺序，1=延迟升序，-1=延迟降序
@@ -374,6 +394,13 @@ $("#selfcheck").addEventListener("click", async () => {
   if (!r.ok) { box.textContent = r.error || "自检失败"; return; }
   box.textContent = (r.items || []).map((i) =>
     (i.ok ? "✓ " : "✗ ") + i.name + "  —  " + i.detail).join("\n");
+});
+
+$("#recheck").addEventListener("click", async () => {
+  $("#healthLine").textContent = "检查中…";
+  const r = await api("/api/health", { body: {} });
+  if (r.ok) toast("A/B 两口延迟已更新");
+  await refreshState();
 });
 
 $("#panelDiscover").addEventListener("click", async () => {

@@ -38,7 +38,8 @@ type Server struct {
 	mu           sync.Mutex
 	lastPull     string
 	autoMsg      string
-	health       HealthResult
+	healthA      HealthResult
+	healthB      HealthResult
 	lastLoginTry time.Time
 	// 自动测速结果
 	delays   map[string]int
@@ -214,7 +215,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(nodeNames)
 	st := s.eng.Status()
 	delays, bestNode, speedAt := s.speedState()
-	routes := s.routeInfo(delays)
+	hA, hB := s.healthState()
+	routes := s.routeInfo(delays, hA, hB)
 	writeJSON(w, 200, map[string]interface{}{
 		"ok":         true,
 		"admin_user": c.AdminUser,
@@ -250,7 +252,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			"core":   c.CorePath,
 		},
 		"last_pull":     s.lastPull,
-		"health":        s.health,
+		"health":        hB,
+		"health_a":      hA,
+		"health_b":      hB,
 		"delays":        delays,
 		"best_node":     bestNode,
 		"speed_at":      speedAt,
@@ -1227,7 +1231,7 @@ func (s *Server) handleSpeedAuto(w http.ResponseWriter, r *http.Request) {
 }
 
 // routeInfo 返回两个入口当前实际走的节点/链路（首页「对外入口」卡片用）
-func (s *Server) routeInfo(delays map[string]int) map[string]interface{} {
+func (s *Server) routeInfo(delays map[string]int, hA, hB HealthResult) map[string]interface{} {
 	out := map[string]interface{}{
 		"a": map[string]interface{}{"group": "BEST", "now": "", "delay": 0},
 		"b": map[string]interface{}{"group": "PROXY", "now": "", "delay": 0},
@@ -1249,6 +1253,21 @@ func (s *Server) routeInfo(delays map[string]int) map[string]interface{} {
 	}
 	out["a"] = get("BEST")
 	out["b"] = get("PROXY")
+	if hA.OK {
+		if m, ok := out["a"].(map[string]interface{}); ok {
+			// 节点已经切换走的话，不要把上一次的延迟盖到新节点头上
+			if m["now"] == hA.Target {
+				m["delay"] = hA.Delay
+			}
+		}
+	}
+	if hB.OK {
+		if m, ok := out["b"].(map[string]interface{}); ok {
+			if m["now"] == hB.Target {
+				m["delay"] = hB.Delay
+			}
+		}
+	}
 	if s.cfg.ChainAutoEntry {
 		if b, ok := out["b"].(map[string]interface{}); ok {
 			if g, ok2 := proxies["BEST"].(map[string]interface{}); ok2 {
@@ -1258,6 +1277,13 @@ func (s *Server) routeInfo(delays map[string]int) map[string]interface{} {
 		}
 	}
 	return out
+}
+
+// healthState 返回 A/B 两口最近一次健康检查结果
+func (s *Server) healthState() (HealthResult, HealthResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.healthA, s.healthB
 }
 
 // speedState 返回测速结果的副本
@@ -1312,45 +1338,57 @@ func (s *Server) StartBackground(ctx context.Context) {
 	}()
 }
 
-// checkHealth 测试当前出口是否可用（用于发现节点失效，提示重新导入节点）
+// checkHealth 同时测 A 口（最低延迟节点）与 B 口（链式）的当前延迟
 func (s *Server) checkHealth() {
+	now := time.Now().Unix()
 	if !s.eng.Status().Running {
 		s.mu.Lock()
-		s.health = HealthResult{OK: false, Err: "内核未运行", CheckedAt: time.Now().Unix()}
+		s.healthA = HealthResult{Err: "内核未运行", CheckedAt: now}
+		s.healthB = HealthResult{Err: "内核未运行", CheckedAt: now}
 		s.mu.Unlock()
 		return
 	}
-	target := s.cfg.ExitNode
-	ctx, cancel := contextWithTimeout(8 * time.Second)
+	targetA, targetB := "", s.cfg.ExitNode
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if raw, err := s.eng.Proxies(ctx); err == nil {
 		if m, ok := raw["proxies"].(map[string]interface{}); ok {
-			if g, ok := m["PROXY"].(map[string]interface{}); ok {
-				if now, ok := g["now"].(string); ok && now != "" {
-					target = now
+			get := func(g string) string {
+				if v, ok := m[g].(map[string]interface{}); ok {
+					now, _ := v["now"].(string)
+					return now
 				}
+				return ""
+			}
+			if v := get("BEST"); v != "" {
+				targetA = v
+			}
+			if v := get("PROXY"); v != "" {
+				targetB = v
 			}
 		}
 	}
 	cancel()
-	if target == "" {
-		s.mu.Lock()
-		s.health = HealthResult{OK: false, Err: "未选择出口节点", CheckedAt: time.Now().Unix()}
-		s.mu.Unlock()
-		return
-	}
-	cctx, ccancel := contextWithTimeout(10 * time.Second)
-	d, err := s.eng.Delay(cctx, target, "http://cp.cloudflare.com/generate_204")
-	ccancel()
-	h := HealthResult{Target: target, CheckedAt: time.Now().Unix()}
-	if err != nil {
-		h.OK = false
-		h.Err = err.Error()
-	} else {
+
+	test := func(target string) HealthResult {
+		h := HealthResult{Target: target, CheckedAt: time.Now().Unix()}
+		if target == "" {
+			h.Err = "未选到节点"
+			return h
+		}
+		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+		d, err := s.eng.Delay(cctx, target, engine.SpeedTestURL)
+		ccancel()
+		if err != nil {
+			h.Err = err.Error()
+			return h
+		}
 		h.OK = true
 		h.Delay = d
+		return h
 	}
+	ha, hb := test(targetA), test(targetB)
 	s.mu.Lock()
-	s.health = h
+	s.healthA, s.healthB = ha, hb
 	s.mu.Unlock()
 }
 
@@ -1552,11 +1590,9 @@ var _ = filepath.Join
 var _ = subtle.ConstantTimeCompare
 var _ = os.Getenv
 
-// handleHealthNow 手动触发一次出口健康检查
+// handleHealthNow 手动触发一次双口健康检查
 func (s *Server) handleHealthNow(w http.ResponseWriter, r *http.Request) {
 	s.checkHealth()
-	s.mu.Lock()
-	h := s.health
-	s.mu.Unlock()
-	writeJSON(w, 200, map[string]interface{}{"ok": h.OK, "health": h})
+	hA, hB := s.healthState()
+	writeJSON(w, 200, map[string]interface{}{"ok": hA.OK && hB.OK, "health_a": hA, "health_b": hB})
 }
