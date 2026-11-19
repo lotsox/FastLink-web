@@ -279,6 +279,19 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
 		return
 	}
+	// 冷却：手动登录 30 分钟内只允许一次（面板对频繁登录/探测很敏感）
+	if s.cfg.LastPanelLogin > 0 {
+		if left := 30*time.Minute - time.Since(time.Unix(s.cfg.LastPanelLogin, 0)); left > 0 {
+			writeJSON(w, 429, map[string]interface{}{
+				"ok":    false,
+				"error": fmt.Sprintf("登录冷却中：请 %.0f 分钟后再试（防止面板风控）", left.Minutes()),
+				"hint":  "面板连不上时反复点登录没有意义，还会把来源 IP 打进风控。需要节点请用「手动导入」或节点同步。",
+			})
+			return
+		}
+	}
+	s.cfg.LastPanelLogin = time.Now().Unix()
+	_ = store.Save()
 	if in.FetchProxy != s.cfg.FetchProxy {
 		s.cfg.FetchProxy = in.FetchProxy
 		_ = store.Save()
@@ -1072,37 +1085,46 @@ func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 面板可达性：直连 / 经节点
-	probers := []struct {
-		via    string
-		client *panel.Client
-	}{{"direct", s.newPanel(s.cfg.FetchProxy)}}
-	if st.Running {
-		probers = append(probers, struct {
+	// 默认关闭：每次自检会打 3 域名 × 2 路径 = 6 次面板请求，容易被判为探测
+	if os.Getenv("FLAPP_PANEL_PROBE") != "1" {
+		add("面板探测", true, "已跳过（默认不探测面板，避免触发风控；需要时设置环境变量 FLAPP_PANEL_PROBE=1 并重启）")
+	} else {
+		probers := []struct {
 			via    string
 			client *panel.Client
-		}{"via-node", s.newPanel(s.engineProxyURL())})
-	}
-	for _, pr := range probers {
-		for _, b := range dedupeStrings(append(append([]string{}, s.cfg.PanelExtra...), panel.DefaultDomains...)) {
-			ctx, cancel := contextWithTimeout(10 * time.Second)
-			err := pr.client.Probe(ctx, b)
-			cancel()
-			if err != nil {
-				add("面板["+pr.via+"] "+hostOf(b), false, err.Error())
-			} else {
-				add("面板["+pr.via+"] "+hostOf(b), true, "ok")
+		}{{"direct", s.newPanel(s.cfg.FetchProxy)}}
+		if st.Running {
+			probers = append(probers, struct {
+				via    string
+				client *panel.Client
+			}{"via-node", s.newPanel(s.engineProxyURL())})
+		}
+		for _, pr := range probers {
+			for _, b := range dedupeStrings(append(append([]string{}, s.cfg.PanelExtra...), panel.DefaultDomains...)) {
+				ctx, cancel := contextWithTimeout(10 * time.Second)
+				err := pr.client.Probe(ctx, b)
+				cancel()
+				if err != nil {
+					add("面板["+pr.via+"] "+hostOf(b), false, err.Error())
+				} else {
+					add("面板["+pr.via+"] "+hostOf(b), true, "ok")
+				}
 			}
 		}
 	}
-	// 远程配置源：客户端唯一的「面板域名」来源
-	dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
-	_, derrs := s.newPanel(s.cfg.FetchProxy).DiscoverDomains(dctx, "")
-	dcancel()
-	if len(derrs) == 0 {
-		add("远程配置源", true, "ok")
+	// 远程配置源：客户端唯一的「面板域名」来源（同样默认不探测，避免制造扫描流量）
+	if os.Getenv("FLAPP_PANEL_PROBE") != "1" {
+		add("远程配置源", true, "已跳过（默认关闭，理由同面板探测）")
 	} else {
-		for src, e := range derrs {
-			add("远程配置 "+hostOf(src), false, e)
+		dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, derrs := s.newPanel(s.cfg.FetchProxy).DiscoverDomains(dctx, "")
+		dcancel()
+		if len(derrs) == 0 {
+			add("远程配置源", true, "ok")
+		} else {
+			for src, e := range derrs {
+				add("远程配置 "+hostOf(src), false, e)
+			}
 		}
 	}
 

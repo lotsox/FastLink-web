@@ -419,6 +419,9 @@ $("#panelDiscover").addEventListener("click", async () => {
 });
 
 $("#panelLogin").addEventListener("click", async () => {
+  const btn = $("#panelLogin");
+  btn.disabled = true;                       // 防止连点：每次点击都是 6 次面板请求
+  setTimeout(() => { btn.disabled = false; }, 30000);
   $("#panelMsg").textContent = "登录中…（面板不可达时最长约 45 秒）";
   const r = await api("/api/panel/login", {
     body: {

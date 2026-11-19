@@ -50,6 +50,7 @@ type Config struct {
 	PanelToken       string   `json:"panel_token"`
 	PanelSecret      string   `json:"panel_secret"`       // 登录口令；仅手动登录时使用
 	PanelAutoRelogin bool     `json:"panel_auto_relogin"` // 是否允许后台自动重登面板（默认关闭，避免触发风控）
+	LastPanelLogin   int64    `json:"last_panel_login"`   // 上次手动登录时间：用于冷却，防止连点触发风控
 	SubURL           string   `json:"subscribe_url"`
 	SubRefreshHours  int      `json:"sub_refresh_hours"`
 	APIPrefix        string   `json:"api_prefix"`
