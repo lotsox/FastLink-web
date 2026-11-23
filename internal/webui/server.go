@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,6 +46,11 @@ type Server struct {
 	delays   map[string]int
 	bestNode string
 	speedAt  int64
+	// 自愈：连续失败计数与上次自愈时间
+	failStreak   int
+	lastRecover  time.Time
+	recoverCount int
+	restartMu    sync.Mutex
 }
 
 func New(cfg *store.Config, eng *engine.Engine) *Server {
@@ -251,10 +257,15 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			"api":    c.APIAddr,
 			"core":   c.CorePath,
 		},
-		"last_pull":     s.lastPull,
-		"health":        hB,
-		"health_a":      hA,
-		"health_b":      hB,
+		"last_pull": s.lastPull,
+		"health":    hB,
+		"health_a":  hA,
+		"health_b":  hB,
+		"self_heal": map[string]interface{}{
+			"fail_streak": s.failStreak,
+			"count":       s.recoverCount,
+			"last_at":     s.lastRecover.Unix(),
+		},
 		"delays":        delays,
 		"best_node":     bestNode,
 		"speed_at":      speedAt,
@@ -469,13 +480,21 @@ func (s *Server) handleSubManual(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "未能解析出任何节点", "errors": errs})
 		return
 	}
-	s.cfg.Nodes = nodes
+	s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
 	s.cfg.SubRaw = text
 	s.cfg.Account.Source = src
 	s.cfg.Account.LastRefresh = time.Now().Unix()
 	fixChain(s.cfg)
 	_ = store.Save()
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": len(nodes), "errors": errs, "source": src})
+	msg := ""
+	if s.eng.Status().Running {
+		if err := s.restart(); err != nil {
+			msg = "已保存，但重启内核失败: " + err.Error()
+		} else {
+			msg = "已保存并重启内核"
+		}
+	}
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": len(s.cfg.Nodes), "errors": errs, "source": src, "message": msg})
 }
 
 func (s *Server) applySubscription(body []byte, userinfo, source string) (int, error) {
@@ -488,7 +507,7 @@ func (s *Server) applySubscription(body []byte, userinfo, source string) (int, e
 		}
 		nodes = ns
 	}
-	s.cfg.Nodes = nodes
+	s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
 	s.cfg.SubRaw = string(body)
 	s.cfg.Account.Source = source
 	s.cfg.Account.LastRefresh = time.Now().Unix()
@@ -505,6 +524,36 @@ func (s *Server) applySubscription(body []byte, userinfo, source string) (int, e
 	}
 	fixChain(s.cfg)
 	return len(nodes), nil
+}
+
+// mergeCustomNodes 在导入订阅时保留用户自建节点。
+// 订阅里通常只有机场节点，而链式的出口往往是自建落地（如 clean）；
+// 直接整体替换会把它删掉，导致链式静默失效。判定标准：旧节点里
+// 名字不在新列表、且被链式引用（出口或入口）的，视为自建节点保留。
+func mergeCustomNodes(c *store.Config, fresh []store.Node) []store.Node {
+	if c == nil || len(c.Nodes) == 0 {
+		return fresh
+	}
+	inFresh := map[string]bool{}
+	for _, n := range fresh {
+		inFresh[n.Name] = true
+	}
+	referenced := map[string]bool{}
+	for _, e := range c.EntryNodes {
+		referenced[e] = true
+	}
+	if c.ExitNode != "" {
+		referenced[c.ExitNode] = true
+	}
+	out := make([]store.Node, 0, len(fresh)+4)
+	out = append(out, fresh...)
+	for _, n := range c.Nodes {
+		if inFresh[n.Name] || !referenced[n.Name] {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func fixChain(c *store.Config) {
@@ -1358,9 +1407,42 @@ func (s *Server) StartBackground(ctx context.Context) {
 			if s.cfg.HealthMinutes > 0 && time.Since(lastHealth) >= time.Duration(s.cfg.HealthMinutes)*time.Minute {
 				lastHealth = time.Now()
 				s.checkHealth()
+				s.maybeAutoRecover()
 			}
 		}
 	}()
+}
+
+// maybeAutoRecover 在两口连续失败时自动重建配置（重新探测节点域名可用 IP）。
+// 机场会周期性轮换节点域名与边缘 IP，固定下来的 hosts 一旦失效就会全盘不通；
+// 这里让服务自己恢复，不必等人发现。
+func (s *Server) maybeAutoRecover() {
+	if !s.eng.Status().Running {
+		return
+	}
+	hA, hB := s.healthState()
+	if hA.OK || hB.OK {
+		s.failStreak = 0
+		return
+	}
+	s.failStreak++
+	if s.failStreak < 2 { // 连续两轮（默认 10 分钟一轮）都失败才动手，避免抖动误判
+		return
+	}
+	if time.Since(s.lastRecover) < 20*time.Minute {
+		return // 冷却，避免反复重启内核
+	}
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	s.lastRecover = time.Now()
+	s.recoverCount++
+	log.Printf("自愈: A/B 两口连续 %d 轮失败，重新探测节点域名并重建内核配置（第 %d 次）", s.failStreak, s.recoverCount)
+	if err := s.restart(); err != nil {
+		log.Printf("自愈失败: %v", err)
+		return
+	}
+	s.failStreak = 0
+	log.Printf("自愈完成，内核已按最新可达 IP 重启")
 }
 
 // checkHealth 同时测 A 口（最低延迟节点）与 B 口（链式）的当前延迟
