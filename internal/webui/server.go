@@ -655,6 +655,9 @@ func (s *Server) buildAndStart() error {
 	if err != nil {
 		return err
 	}
+	if s.cfg.LearnHostIPs(res.HostIPs) {
+		_ = store.Save()
+	}
 	if err := s.eng.Start(s.cfg.CorePath, store.DataDir(), res.YAML, s.cfg.ListenPort); err != nil {
 		return err
 	}

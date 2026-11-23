@@ -83,6 +83,11 @@ type Config struct {
 	Nodes   []Node  `json:"nodes"`
 	Account Account `json:"account"`
 	SubRaw  string  `json:"sub_raw"`
+
+	// HostPins 手动把节点域名固定到指定 IP；留空则由内核配置生成时自动探测可达边缘
+	HostPins map[string][]string `json:"host_pins"`
+	// HostCache 是自动探测到「确实可用」的节点域名 IP，下次探测时作为候选（DNS 不再返回它时也能用）
+	HostCache map[string][]string `json:"host_cache"`
 }
 
 var (
@@ -178,6 +183,34 @@ func defaults(c *Config) {
 }
 
 func Get() *Config { mu.Lock(); defer mu.Unlock(); return current }
+
+// LearnHostIPs 把探测到的可用节点域名 IP 并入缓存（下次探测时作为候选）。
+// 返回是否发生变化，调用方可据此决定是否落盘。
+func (c *Config) LearnHostIPs(m map[string][]string) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if c.HostCache == nil {
+		c.HostCache = map[string][]string{}
+	}
+	changed := false
+	for host, ips := range m {
+		for _, ip := range ips {
+			found := false
+			for _, old := range c.HostCache[host] {
+				if old == ip {
+					found = true
+					break
+				}
+			}
+			if !found {
+				c.HostCache[host] = append(c.HostCache[host], ip)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
 
 func Save() error {
 	mu.Lock()

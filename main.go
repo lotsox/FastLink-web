@@ -115,6 +115,12 @@ func main() {
 				log.Printf("自动启动失败: %v", err)
 				return
 			}
+			for _, w := range res.Warnings {
+				log.Printf("配置提示: %s", w)
+			}
+			if cfg.LearnHostIPs(res.HostIPs) {
+				_ = store.Save()
+			}
 			if err := eng.Start(cfg.CorePath, dir, res.YAML, cfg.ListenPort); err != nil {
 				log.Printf("自动启动失败: %v", err)
 			} else {

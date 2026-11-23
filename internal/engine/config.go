@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"flappweb/internal/store"
 	"gopkg.in/yaml.v3"
@@ -16,6 +17,8 @@ type BuildResult struct {
 	ChainName  string
 	ProxyNames []string
 	Warnings   []string
+	// HostIPs 是本次探测到的节点域名可用 IP（供上层缓存，下次探测时作为候选）
+	HostIPs map[string][]string
 }
 
 func deepCopy(m map[string]interface{}) map[string]interface{} {
@@ -200,6 +203,26 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 
 	if cfg.AuthUser != "" && cfg.AuthPass != "" {
 		c["authentication"] = []string{cfg.AuthUser + ":" + cfg.AuthPass}
+	}
+
+	// 节点域名多 A 轮询时，只把探测到可用的 IP 交给内核（避免拨到死边缘导致全部失败）
+	extra := map[string][]string{}
+	for h, ips := range cfg.HostCache {
+		extra[h] = append(extra[h], ips...)
+	}
+	for h, ips := range cfg.HostPins {
+		extra[h] = append(extra[h], ips...)
+	}
+	if hostMap, warns := ResolveNodeHosts(nodes, extra, 3*time.Second, 4*time.Second); len(hostMap) > 0 {
+		hosts := map[string]interface{}{}
+		for h, ips := range hostMap {
+			hosts[h] = ips
+		}
+		c["hosts"] = hosts
+		res.Warnings = append(res.Warnings, warns...)
+		res.HostIPs = hostMap
+	} else if len(warns) > 0 {
+		res.Warnings = append(res.Warnings, warns...)
 	}
 
 	out, err := yaml.Marshal(c)
