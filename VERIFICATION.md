@@ -750,3 +750,57 @@ host_cache 已缓存新域名的 10 个可用 IP
 | 域名彻底换新 | 自愈只能修复「IP 变了」；若机场把**域名**也换了，仍需重新导入订阅（本次即如此） |
 | 自建节点 | 只有在被链式引用时才会保留；孤立的自建节点仍会被订阅替换 |
 | 建议 | 机场换域名时，用客户端内存导出（`tools/dump_client_nodes.ps1`）再导入，比重新登录面板稳 |
+
+## 23. Clash 订阅地址拉取（2026-11-26 12:15）
+
+### 23.1 需求
+
+节点页能直接填 Clash 订阅地址并拉取；地址存在本机浏览器，刷新后自动恢复节点列表。
+
+### 23.2 实现
+
+后端：
+
+| 接口 | 作用 |
+|---|---|
+| `POST /api/sub/pull {url, keep_custom}` | 拉取并应用。依次尝试 `原地址`、`+&flag=clash`、`+&flag=mihomo`（地址已含 flag 时跳过）；成功后 `fixChain` + 重启内核 |
+| `GET /api/sub/url` | 返回服务端保存的订阅地址（换浏览器时恢复用） |
+
+- 校验：必须 `http://` 或 `https://`；错误信息按「主机+路径（截断）」展示，**不回显 token**；
+- `keep_custom=true` 时保留被链式引用的自建节点（如 `clean`）；`false` 时清空链式引用，避免指向不存在的节点；
+- 失败返回 502，带 `details`（每个候选的失败原因）与 `hint`。
+
+前端（节点页顶部「Clash 订阅」卡片）：
+
+- URL 输入默认 `type=password`，可点「显示」切换；
+- localStorage：`flapp.clash.url` / `.auto` / `.last` / `.keep`；
+- 首次渲染时 `initClash()` 只跑一次（`CLASH_INITED` 闸门），避免 15 秒轮询触发重复拉取；
+- 「打开页面时自动拉取」仅在**节点为空**或**距上次拉取超过 6 小时**时触发；
+- 换浏览器时 localStorage 为空，回退到服务端 `state.sub_url`，仍能一键拉取；
+- 「忘记地址」只清浏览器，不动服务端配置。
+
+### 23.3 实测
+
+用本地 HTTP 服务托管一份 Clash YAML，走完整链路（不碰机场面板）：
+
+```
+POST /api/sub/pull {"url":"http://127.0.0.1:8099/sub.yaml","keep_custom":true}
+  -> {"ok":true,"nodes":2,"total":3,"via":"direct","message":"已应用并重启内核"}
+  -> 节点变为 TEST-01 / TEST-02 / clean   （自建节点被保留）
+错误地址 -> 502，details 列出「直连失败 … 经节点回环也失败」
+ftp://x   -> 400「订阅地址必须以 http:// 或 https:// 开头」
+```
+
+测试后已恢复原配置：`nodes=73`、`chain exit=clean`、A 口 SG 72ms、B 口 US 256ms。
+
+UI 静态检查：83 个 `$("#id")` 全部存在；`clashUrl` / `clashAuto` / `clashKeep` / localStorage 均在。
+
+### 23.4 影响
+
+| 点 | 说明 |
+|---|---|
+| 订阅地址含 token | 只存本机 localStorage 与服务端 config.json；接口不回显完整地址，错误信息截断且不带 token |
+| 自动拉取 | 有 6 小时节流 + 只在节点为空时立即触发，避免刷新页面就重复打机场 |
+| 与「面板登录」的关系 | 完全独立：不需要账号口令，只要一条可用的 Clash 订阅地址 |
+| 与自建节点 | `keep_custom` 默认勾选，链式出口（clean）不会被订阅覆盖掉 |
+| 拉取后 | 会重启内核，两口瞬断约 2 秒 |

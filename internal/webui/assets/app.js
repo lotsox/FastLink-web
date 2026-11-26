@@ -73,7 +73,96 @@ async function refreshState() {
   for (const fn of [renderEntry, renderOverview, renderNodes, renderChain, renderInbound]) {
     try { fn(); } catch (e) { console.error("render failed:", e); }
   }
+  if (typeof initClash === "function") {
+    try { initClash(s); } catch (e) { console.error("clash init failed:", e); }
+  }
 }
+
+// ---------- Clash 订阅（地址保存在本机浏览器） ----------
+const CLASH_LS = { url: "flapp.clash.url", auto: "flapp.clash.auto", last: "flapp.clash.last", keep: "flapp.clash.keep" };
+const CLASH_AUTO_HOURS = 6;
+
+function lsGet(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function lsDel(k) { try { localStorage.removeItem(k); } catch (e) {} }
+
+function clashAutoWanted(state) {
+  if (lsGet(CLASH_LS.auto, "0") !== "1") return false;
+  const url = $("#clashUrl").value.trim();
+  if (!url) return false;
+  const last = Number(lsGet(CLASH_LS.last, "0") || 0);
+  const empty = !state || !(state.nodes || []).length;
+  if (empty) return true;                       // 没节点，直接拉
+  return Date.now() - last > CLASH_AUTO_HOURS * 3600e3;
+}
+
+async function clashPull(silent) {
+  const url = $("#clashUrl").value.trim();
+  if (!url) { $("#clashMsg").textContent = "请先填写订阅地址"; return false; }
+  $("#clashMsg").textContent = silent ? "自动拉取中…" : "拉取中…（最长约 2 分钟）";
+  $("#clashPull").disabled = true;
+  let r;
+  try {
+    r = await api("/api/sub/pull", { body: { url, keep_custom: $("#clashKeep").checked } });
+  } finally {
+    $("#clashPull").disabled = false;
+  }
+  if (r.ok) {
+    lsSet(CLASH_LS.url, url);
+    lsSet(CLASH_LS.last, String(Date.now()));
+    if (r.sub_url) lsSet(CLASH_LS.url, r.sub_url);
+    $("#clashMsg").textContent = `已拉取 ${r.nodes} 个节点（共 ${r.total}），${r.message || ""}`;
+    await refreshState();
+    return true;
+  }
+  const detail = (r.details && r.details.length) ? "：" + r.details.join("；") : "";
+  $("#clashMsg").textContent = (r.error || "拉取失败") + detail + (r.hint ? "。" + r.hint : "");
+  return false;
+}
+
+let CLASH_INITED = false;
+function initClash(state) {
+  if (CLASH_INITED) return; // 只在页面加载后跑一次，避免每 15 秒轮询触发自动拉取
+  CLASH_INITED = true;
+  // 浏览器里存着就优先用；换浏览器时退回服务端保存的地址
+  const local = lsGet(CLASH_LS.url, "");
+  const url = local || (state && state.sub_url) || "";
+  if (url && !$("#clashUrl").value) $("#clashUrl").value = url;
+  $("#clashAuto").checked = lsGet(CLASH_LS.auto, "0") === "1";
+  const keep = lsGet(CLASH_LS.keep, "1") === "1";
+  $("#clashKeep").checked = keep;
+  const last = Number(lsGet(CLASH_LS.last, "0") || 0);
+  if (!$("#clashMsg").textContent) {
+    $("#clashMsg").textContent = url
+      ? (last ? "上次拉取：" + new Date(last).toLocaleString("zh-CN", { hour12: false }) : "地址已保存，未拉取过")
+      : "填入订阅地址后点「拉取并应用」";
+  }
+  if (clashAutoWanted(state)) {
+    clashPull(true).catch(() => {});
+  }
+}
+
+$("#clashUrl").addEventListener("change", () => {
+  lsSet(CLASH_LS.url, $("#clashUrl").value.trim());
+});
+$("#clashAuto").addEventListener("change", () => {
+  lsSet(CLASH_LS.auto, $("#clashAuto").checked ? "1" : "0");
+});
+$("#clashKeep").addEventListener("change", () => {
+  lsSet(CLASH_LS.keep, $("#clashKeep").checked ? "1" : "0");
+});
+$("#clashPeek").addEventListener("click", () => {
+  const el = $("#clashUrl");
+  const show = el.type === "password";
+  el.type = show ? "text" : "password";
+  $("#clashPeek").textContent = show ? "隐藏" : "显示";
+});
+$("#clashPull").addEventListener("click", () => { clashPull(false); });
+$("#clashForget").addEventListener("click", () => {
+  lsDel(CLASH_LS.url); lsDel(CLASH_LS.last);
+  $("#clashUrl").value = "";
+  $("#clashMsg").textContent = "已从本机浏览器移除（服务端订阅地址未改动）";
+});
 
 // ---------- 对外入口卡片 ----------
 let SHOW_PASS = false;

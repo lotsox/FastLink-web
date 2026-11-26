@@ -80,6 +80,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/panel/login", s.auth(s.handlePanelLogin))
 	mux.HandleFunc("/api/sub/refresh", s.auth(s.handleSubRefresh))
 	mux.HandleFunc("/api/sub/manual", s.auth(s.handleSubManual))
+	mux.HandleFunc("/api/sub/pull", s.auth(s.handleSubPull))
+	mux.HandleFunc("/api/sub/url", s.auth(s.handleSubURL))
 	mux.HandleFunc("/api/nodes", s.auth(s.handleNodes))
 	mux.HandleFunc("/api/chain", s.auth(s.handleChain))
 	mux.HandleFunc("/api/inbound", s.auth(s.handleInbound))
@@ -495,6 +497,111 @@ func (s *Server) handleSubManual(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": len(s.cfg.Nodes), "errors": errs, "source": src, "message": msg})
+}
+
+// subPullCandidates 为「直接填 Clash 订阅地址」准备的候选：
+// 很多面板按 UA 或 flag 参数决定返回 Clash YAML 还是 base64 节点列表，
+// 原地址失败时依次尝试 flag=clash / flag=mihomo。
+func subPullCandidates(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := []string{raw}
+	if !strings.Contains(raw, "flag=") {
+		sep := "?"
+		if strings.Contains(raw, "?") {
+			sep = "&"
+		}
+		out = append(out, raw+sep+"flag=clash", raw+sep+"flag=mihomo")
+	}
+	return out
+}
+
+// handleSubPull 拉取一个 Clash 订阅地址并应用到内核。
+// 与 /api/sub/manual 的区别：专为「外部 Clash 订阅」设计，带 flag 回退，
+// 并且成功后重启内核，保证界面上的节点和实际运行的一致。
+func (s *Server) handleSubPull(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		URL  string `json:"url"`
+		Keep bool   `json:"keep_custom"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+		return
+	}
+	u := strings.TrimSpace(in.URL)
+	if u == "" {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请填写 Clash 订阅地址"})
+		return
+	}
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "订阅地址必须以 http:// 或 https:// 开头"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+
+	var errs []string
+	for _, cand := range subPullCandidates(u) {
+		sub, via, finalURL, err := s.fetchSubscription(ctx, cand)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s：%v", shortURLLabel(cand), err))
+			continue
+		}
+		n, aerr := s.applySubscription(sub.Body, sub.UserInfo, "subscription")
+		if aerr != nil {
+			errs = append(errs, fmt.Sprintf("%s：%v", shortURLLabel(cand), aerr))
+			continue
+		}
+		if finalURL != "" {
+			s.cfg.SubURL = finalURL
+		}
+		if !in.Keep {
+			// 用户明确要求不保留：直接清掉链式引用，避免指向已不存在的节点
+			s.cfg.ExitNode = ""
+			s.cfg.EntryNodes = nil
+			s.cfg.ChainAutoEntry = false
+		}
+		fixChain(s.cfg)
+		_ = store.Save()
+		msg := "已应用"
+		if s.eng.Status().Running {
+			if rerr := s.restart(); rerr != nil {
+				msg = "已保存，但重启内核失败: " + rerr.Error()
+			} else {
+				msg = "已应用并重启内核"
+			}
+		}
+		writeJSON(w, 200, map[string]interface{}{
+			"ok": true, "nodes": n, "total": len(s.cfg.Nodes), "via": via,
+			"message": msg, "sub_url": s.cfg.SubURL,
+		})
+		return
+	}
+	writeJSON(w, 502, map[string]interface{}{
+		"ok": false, "error": "拉取失败", "details": errs,
+		"hint": "先在浏览器里打开该订阅地址，确认能直接下载到 Clash 配置（而不是登录页）；部分机场需要在地址后加 &flag=clash。",
+	})
+}
+
+// shortURLLabel 去掉 token 等敏感部分，只留主机与路径前缀，便于展示错误
+func shortURLLabel(raw string) string {
+	pu, err := url.Parse(raw)
+	if err != nil {
+		return "订阅地址"
+	}
+	label := pu.Host + pu.Path
+	if len(label) > 48 {
+		label = label[:48] + "…"
+	}
+	return label
+}
+
+// handleSubURL 返回当前保存的订阅地址（用于新浏览器恢复）
+func (s *Server) handleSubURL(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "sub_url": s.cfg.SubURL})
 }
 
 func (s *Server) applySubscription(body []byte, userinfo, source string) (int, error) {

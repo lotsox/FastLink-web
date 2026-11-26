@@ -138,6 +138,21 @@
     </section>
 
     <section id="tab-nodes" class="tab">
+      <div class="card sub-card">
+        <h2>Clash 订阅 <span class="muted" style="font-weight:400;font-size:12px">填入订阅地址拉取节点，地址只存在本机浏览器</span></h2>
+        <div class="row">
+          <input id="clashUrl" class="grow" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="https://example.com/api/v1/client/subscribe?token=...">
+          <button class="ghost mini" id="clashPeek" title="显示 / 隐藏地址">显示</button>
+          <button class="primary" id="clashPull">拉取并应用</button>
+        </div>
+        <div class="row">
+          <label class="inline"><input type="checkbox" id="clashAuto"> 打开页面时自动拉取（超过 6 小时才拉）</label>
+          <label class="inline"><input type="checkbox" id="clashKeep" checked> 保留自建节点（如 clean）</label>
+          <button class="ghost mini" id="clashForget">忘记地址</button>
+          <span class="muted" id="clashMsg"></span>
+        </div>
+      </div>
       <div class="card">
         <div class="row">
           <input id="nodeSearch" placeholder="搜索节点…">
