@@ -1589,21 +1589,44 @@ func (s *Server) checkHealth() {
 			h.Err = "未选到节点"
 			return h
 		}
-		cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
-		d, err := s.eng.Delay(cctx, target, engine.SpeedTestURL)
-		ccancel()
-		if err != nil {
-			h.Err = err.Error()
-			return h
+		var lastErr error
+		// 单次失败可能只是节点瞬时抖动，重试一次再判定，避免误报
+		for attempt := 0; attempt < 2; attempt++ {
+			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
+			d, err := s.eng.Delay(cctx, target, engine.SpeedTestURL)
+			ccancel()
+			if err == nil {
+				h.OK = true
+				h.Delay = d
+				return h
+			}
+			lastErr = err
+			time.Sleep(700 * time.Millisecond)
 		}
-		h.OK = true
-		h.Delay = d
+		h.Err = describeDelayErr(lastErr)
 		return h
 	}
 	ha, hb := test(targetA), test(targetB)
 	s.mu.Lock()
 	s.healthA, s.healthB = ha, hb
 	s.mu.Unlock()
+}
+
+// describeDelayErr 把内核的 delay 错误翻译成能直接指导操作的中文
+func describeDelayErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "503"):
+		return "节点拨不通（503）——该线路当前连不上，稍后自动切换；持续失败说明机场边缘 IP 已轮换，需要重新拉取订阅"
+	case strings.Contains(msg, "504"):
+		return "测速超时（504）——线路可达但太慢或被限速，可换节点"
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "i/o timeout"):
+		return "连接超时——线路不可达，多为机场边缘 IP 失效，需要重新拉取订阅"
+	}
+	return msg
 }
 
 // HealthResult 是出口健康检查结果
