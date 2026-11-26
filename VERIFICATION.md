@@ -906,3 +906,70 @@ provider.yaml 下载成功 -> name: A 口 · 自动选线  server: <VPS>  port: 
 | 改「对外地址」 | 会改变配置里的 server，token 不变（token 只绑定账号/口令），已下载的旧配置仍能用旧地址 |
 | 只导出 A 口 | B 口（链式）不导出：链式是给你自己编排的，随节点变化，不适合当稳定入口分发 |
 | 与「Clash 订阅拉取」的区别 | 前者是**拉进来**的节点源，本功能是**发出去**的入口，两者互不影响 |
+
+## 26. Clash 链接 v2：双端口 + SOCKS5(UDP) + 备注名（2026-11-26 13:50）
+
+### 26.1 为什么改
+
+v1 只导 A 口，且节点类型是 `http`。HTTP 代理**不能承载 UDP**（无 CONNECT-UDP），
+在 Clash 里用会表现为 QUIC/游戏/语音类流量异常。改为：
+
+- 每个端口导出**两个节点**：`SOCKS5`（`udp: true`，默认选中）+ `HTTP`（兼容性兜底）；
+- A/B 两个端口都能导出，各自一个 `select` 组；
+- 备注名可改（只影响新下载的配置，不影响 token）。
+
+### 26.2 接口
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/api/sub/export` | POST `{port:"a"\|"b", name?}` | 开启该端口导出，返回 `/sub/<port>/<token>` |
+| `/api/sub/export` | DELETE `{port}` | 撤销该端口；两个都撤销后签名密钥清空 |
+| `/sub/{port}/{token}` | GET | 返回 Clash YAML |
+
+token = `HMAC-SHA256(密钥, "v2:<port>:<user>:<pass>:<listenPort>")`，见 config.json。
+因此**端口不同 token 不同**（A 的 token 不能取 B），改口令后全部失效。
+
+### 26.3 实测
+
+**下载 + 当配置文件运行（等价于 Clash 客户端「导入订阅」后的行为）**
+
+```
+A 链接（23 行 YAML）-> mihomo 运行 -> 出口 ip=REDACTED_IP loc=SG   （A 口 = 最低延迟）
+B 链接（23 行 YAML）-> mihomo 运行 -> 出口 loc=US                     （B 口 = 链式 → clean）
+导出的 A 配置片段：
+  - name: <备注> · SOCKS5   type: socks5  port: 7890  udp: true
+  - name: <备注> · HTTP     type: http    port: 7890
+  proxy-groups: [{name: <备注> A口, type: select, proxies: [SOCKS5, HTTP]}]
+  rules: [MATCH,<备注> A口]
+```
+
+**接口行为**
+
+```
+POST a -> 200 {"path":"/sub/a/<44>"}      POST b -> 200 {"path":"/sub/b/<44>"}
+A 的 token 去取 /sub/b/... -> 404         错误 token -> 404
+非 JSON POST -> 415                       GET /api/sub/export -> 405
+DELETE a -> 200，A 链接 404，B 仍可用      两个都撤销 -> 密钥清空、state.export 全 false
+```
+
+**测试中发现的一个客户端限制（已写进 README）**
+
+把链接当 `proxy-providers`（而非当配置文件）时，mihomo 的首次拉取会走规则；
+若目标 `select` 组此时还没有任何可用节点，拉取会卡住、组一直是 `COMPATIBLE`。
+给 provider 加 `proxy: DIRECT` 或组里先放 `DIRECT` 即可。
+本项不是导出端的问题：同一链接用 curl / 当配置文件都正常。
+
+### 26.4 单元测试
+
+`internal/webui/clash_export_test.go`（11 个用例）覆盖：A/B 端口映射与标签、
+对外地址回退与非法的拒绝、token 与端口/口令绑定、YAML 内含 SOCKS5(udp)+HTTP 两节点、
+备注名生效、撤销后失效、非 JSON 与非法端口与错误方法。
+
+### 26.5 影响与边界
+
+| 点 | 说明 |
+|---|---|
+| UDP | 已声明 `udp: true` 且入口是 mixed（同时接受 SOCKS5 与 HTTP）；未做 UDP 实链验证（本机无合适 UDP 测试面） |
+| 安全 | 链接含代理口令，等同口令外泄；撤销会立刻断开所有已分发链接的下一次刷新 |
+| 备注名 | 只改新配置里的显示名；已分发的配置仍是旧名，但 token 不变、仍可用 |
+| B 口语义 | B 口是链式（可能是「自动最快 → 自建落地」），链一改，B 链接的效果跟着变 |

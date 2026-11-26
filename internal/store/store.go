@@ -66,7 +66,10 @@ type Config struct {
 	SpeedMinutes int    `json:"speed_minutes"` // 自动测速间隔（分钟，0=关闭）
 	AuthUser     string `json:"auth_user"`
 	AuthPass     string `json:"auth_pass"`
-	ClashAKey    string `json:"clash_a_key,omitempty"` // A 口订阅的签名密钥，留空时停用
+	ExportKey    string `json:"export_key,omitempty"`  // 订阅链接签名密钥，留空时全部停用
+	ExportName   string `json:"export_name,omitempty"` // 节点备注名
+	ExportPortA  bool   `json:"export_port_a"`         // 导出 A 口链接
+	ExportPortB  bool   `json:"export_port_b"`         // 导出 B 口链接
 
 	// 线路与链式
 	ExitNode   string   `json:"exit_node"`
@@ -219,40 +222,56 @@ func Save() error {
 	return saveLocked()
 }
 
-func ClashAExportKey() string {
+// ExportState 返回订阅导出的当前状态快照。
+func ExportState() (key, name string, portA, portB bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	if current == nil {
-		return ""
+		return "", "", false, false
 	}
-	return current.ClashAKey
+	return current.ExportKey, current.ExportName, current.ExportPortA, current.ExportPortB
 }
 
-// SetClashAExport 启用时复用现有密钥，停用后再启用会生成新密钥。
-func SetClashAExport(enabled bool) (string, error) {
+// SetExport 开启或关闭某个端口的订阅导出，返回（必要时新建的）签名密钥。
+// 关闭最后一个端口时连密钥一起清掉，重新开启会得到新密钥。
+func SetExport(port string, enabled bool, name string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if current == nil {
 		return "", errors.New("store not opened")
 	}
-	previous := current.ClashAKey
-	if enabled == (previous != "") {
-		return previous, nil
+	if port != "a" && port != "b" {
+		return "", errors.New("unsupported port")
 	}
-	var key string
-	if enabled {
-		b := make([]byte, 32)
-		if _, err := rand.Read(b); err != nil {
-			return "", err
+	prevKey, prevName, prevA, prevB := current.ExportKey, current.ExportName, current.ExportPortA, current.ExportPortB
+
+	switch port {
+	case "a":
+		current.ExportPortA = enabled
+	case "b":
+		current.ExportPortB = enabled
+	}
+	if name != "" {
+		current.ExportName = name
+	}
+	if current.ExportPortA || current.ExportPortB {
+		if current.ExportKey == "" {
+			b := make([]byte, 32)
+			if _, err := rand.Read(b); err != nil {
+				return "", err
+			}
+			current.ExportKey = base64.RawURLEncoding.EncodeToString(b)
 		}
-		key = base64.RawURLEncoding.EncodeToString(b)
+	} else {
+		current.ExportKey = ""
 	}
-	current.ClashAKey = key
+
 	if err := saveLocked(); err != nil {
-		current.ClashAKey = previous
+		current.ExportKey, current.ExportName = prevKey, prevName
+		current.ExportPortA, current.ExportPortB = prevA, prevB
 		return "", err
 	}
-	return key, nil
+	return current.ExportKey, nil
 }
 
 func saveLocked() error {

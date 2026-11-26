@@ -60,10 +60,16 @@
             <span class="muted" id="entryHint"></span>
           </div>
           <div class="row">
-            <button class="ghost" id="copyClashA" disabled>复制 A 口 Clash 链接</button>
-            <button class="ghost mini" id="revokeClashA" disabled>撤销链接</button>
-            <span class="muted">在 Clash 中按 URL 导入。链接可下载含代理口令的配置。</span>
-            <input id="clashALink" class="hidden mono" readonly aria-label="A 口 Clash 订阅链接">
+            <label class="inline">节点备注名<input id="exportName" class="mono" style="width:130px" placeholder="Flapp"></label>
+            <button class="ghost mini" id="saveExportName">保存</button>
+            <button class="ghost" data-export="a">复制 A 口 Clash 链接</button>
+            <button class="ghost mini" data-revoke="a">撤销 A</button>
+            <button class="ghost" data-export="b">复制 B 口 Clash 链接</button>
+            <button class="ghost mini" data-revoke="b">撤销 B</button>
+          </div>
+          <div class="row">
+            <span class="muted">在 Clash 客户端「从 URL 导入」。链接含代理口令，等于口令本身，别外发；改口令即失效。</span>
+            <input id="exportLink" class="hidden mono" readonly aria-label="Clash 订阅链接">
           </div>
         </div>
         <div class="card">

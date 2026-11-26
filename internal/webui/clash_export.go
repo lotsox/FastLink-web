@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"mime"
 	"net"
@@ -16,76 +17,214 @@ import (
 )
 
 const (
-	clashANodeName  = "A 口 · 自动选线"
-	clashAGroupName = "Flapp A"
+	defaultExportName = "Flapp"
+	exportSocks5Type  = "socks5"
+	exportHTTPType    = "http"
 )
 
 var clashDomain = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.?$`)
 
-type clashAProxy struct {
+// exportNode 是订阅里的一个代理条目。socks5 带 udp，客户端可走 UDP
+// （mihomo 的 mixed 入口同时接受 HTTP 与 SOCKS5）。
+type exportNode struct {
 	Name     string `yaml:"name"`
 	Type     string `yaml:"type"`
 	Server   string `yaml:"server"`
 	Port     int    `yaml:"port"`
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+	UDP      bool   `yaml:"udp,omitempty"`
 }
 
-func (s *Server) handleClashAExportLink(w http.ResponseWriter, r *http.Request) {
+type exportTarget struct {
+	Port   int
+	Label  string // 端口标签：A / B
+	Server string
+	User   string
+	Pass   string
+	Name   string
+}
+
+// exportInfo 给 /api/state 用：前端据此决定按钮可用性
+func exportInfo() map[string]any {
+	key, name, a, b := store.ExportState()
+	if name == "" {
+		name = defaultExportName
+	}
+	return map[string]any{"enabled_a": key != "" && a, "enabled_b": key != "" && b, "name": name}
+}
+
+// exportPort 校验端口参数
+func normalizeExportPort(p string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "a", "7890":
+		return "a", true
+	case "b", "7891":
+		return "b", true
+	}
+	return "", false
+}
+
+// exportTarget 根据 PublicHost / 请求 Host 和端口配置组装目标
+func (s *Server) exportTarget(port, requestHost string) (exportTarget, bool) {
+	cfg := s.cfg
+	cfg.Mu.Lock()
+	label := "A"
+	listenPort := cfg.ListenPort
+	if port == "b" {
+		label = "B"
+		listenPort = cfg.ListenPortB
+	}
+	host := strings.TrimSpace(cfg.PublicHost)
+	user, pass := cfg.AuthUser, cfg.AuthPass
+	name := strings.TrimSpace(cfg.ExportName)
+	cfg.Mu.Unlock()
+
+	if host == "" {
+		host = requestHost
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() {
+			return exportTarget{}, false
+		}
+	} else if !clashDomain.MatchString(host) {
+		return exportTarget{}, false
+	}
+	if listenPort < 1 || listenPort > 65535 || user == "" || pass == "" {
+		return exportTarget{}, false
+	}
+	if name == "" {
+		name = defaultExportName
+	}
+	return exportTarget{Port: listenPort, Label: label, Server: host, User: user, Pass: pass, Name: name}, true
+}
+
+func (t exportTarget) nodes() []exportNode {
+	base := fmt.Sprintf("%s %s口", t.Name, t.Label)
+	return []exportNode{
+		{Name: base + " · SOCKS5", Type: exportSocks5Type, Server: t.Server, Port: t.Port,
+			Username: t.User, Password: t.Pass, UDP: true},
+		{Name: base + " · HTTP", Type: exportHTTPType, Server: t.Server, Port: t.Port,
+			Username: t.User, Password: t.Pass},
+	}
+}
+
+func (t exportTarget) groupName() string { return fmt.Sprintf("%s %s口", t.Name, t.Label) }
+
+// exportToken 由密钥 + 端口 + 账号口令派生；改口令或换密钥都会让旧链接失效。
+func exportToken(key, port string, t exportTarget) string {
+	mac := hmac.New(sha256.New, []byte(key))
+	_, _ = fmt.Fprintf(mac, "flapp-sub-export-v2:%s:%q:%q:%d", port, t.User, t.Pass, t.Port)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// handleClashExportLink 管理订阅链接：POST 开启并返回路径，DELETE 撤销。
+func (s *Server) handleClashExportLink(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	var (
+		port   string
+		ok     bool
+		name   string
+		target exportTarget
+	)
 	switch r.Method {
-	case http.MethodPost:
+	case http.MethodPost, http.MethodDelete:
 		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if mediaType != "application/json" {
 			writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "请使用 JSON 请求"})
 			return
 		}
-		proxy, ok := s.clashAProxy(r.Host)
+		var in struct {
+			Port string `json:"port"`
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+			return
+		}
+		port, ok = normalizeExportPort(in.Port)
 		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先在「代理入口」设置有效的对外地址、A 口端口和鉴权"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "端口只能是 a 或 b"})
 			return
 		}
-		key, err := store.SetClashAExport(true)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存订阅链接失败"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": "/sub/" + clashAToken(key, proxy)})
-	case http.MethodDelete:
-		if _, err := store.SetClashAExport(false); err != nil {
+		name = strings.TrimSpace(in.Name)
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "请求方法不支持"})
+		return
+	}
+
+	if r.Method == http.MethodDelete {
+		if _, err := store.SetExport(port, false, name); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "撤销订阅链接失败"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	default:
-		w.Header().Set("Allow", "POST, DELETE")
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "请求方法不支持"})
+		return
 	}
+
+	if target, ok = s.exportTarget(port, r.Host); !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请先在「代理入口」设置有效的对外地址、端口和鉴权"})
+		return
+	}
+	key, err := store.SetExport(port, true, name)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存订阅链接失败"})
+		return
+	}
+	// 名字可能刚被更新，重新取一次目标
+	if target, ok = s.exportTarget(port, r.Host); !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "配置不完整"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"path": fmt.Sprintf("/sub/%s/%s", port, exportToken(key, port, target)),
+		"name": target.groupName(),
+	})
 }
 
-func (s *Server) handleClashAExport(w http.ResponseWriter, r *http.Request) {
+// handleClashExport 输出 Clash 配置。凭据在 URL 路径里，不依赖后台会话。
+func (s *Server) handleClashExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	key := store.ClashAExportKey()
-	if key == "" {
+	port, ok := normalizeExportPort(r.PathValue("port"))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	proxy, ok := s.clashAProxy(r.Host)
-	if !ok || !hmac.Equal([]byte(r.PathValue("token")), []byte(clashAToken(key, proxy))) {
+	key, _, enabledA, enabledB := store.ExportState()
+	if key == "" || (port == "a" && !enabledA) || (port == "b" && !enabledB) {
+		http.NotFound(w, r)
+		return
+	}
+	target, ok := s.exportTarget(port, r.Host)
+	if !ok || !hmac.Equal([]byte(r.PathValue("token")), []byte(exportToken(key, port, target))) {
 		http.NotFound(w, r)
 		return
 	}
 
-	body, err := yaml.Marshal(map[string]any{
+	nodes := target.nodes()
+	names := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		names = append(names, n.Name)
+	}
+	doc := map[string]any{
 		"mode":    "rule",
-		"proxies": []clashAProxy{proxy},
+		"proxies": nodes,
 		"proxy-groups": []map[string]any{{
-			"name":    clashAGroupName,
+			"name":    target.groupName(),
 			"type":    "select",
-			"proxies": []string{proxy.Name},
+			"proxies": names,
 		}},
-		"rules": []string{"MATCH," + clashAGroupName},
-	})
+		"rules": []string{"MATCH," + target.groupName()},
+	}
+	body, err := yaml.Marshal(doc)
 	if err != nil {
 		http.Error(w, "订阅生成失败", http.StatusInternalServerError)
 		return
@@ -95,42 +234,4 @@ func (s *Server) handleClashAExport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
 	}
-}
-
-func (s *Server) clashAProxy(requestHost string) (clashAProxy, bool) {
-	cfg := s.cfg
-	cfg.Mu.Lock()
-	defer cfg.Mu.Unlock()
-
-	host := strings.TrimSpace(cfg.PublicHost)
-	if host == "" {
-		host = requestHost
-		if name, _, err := net.SplitHostPort(host); err == nil {
-			host = name
-		}
-	}
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsUnspecified() {
-			return clashAProxy{}, false
-		}
-	} else if !clashDomain.MatchString(host) {
-		return clashAProxy{}, false
-	}
-	if cfg.ListenPort < 1 || cfg.ListenPort > 65535 || cfg.AuthUser == "" || cfg.AuthPass == "" {
-		return clashAProxy{}, false
-	}
-	return clashAProxy{
-		Name: clashANodeName, Type: "http", Server: host, Port: cfg.ListenPort,
-		Username: cfg.AuthUser, Password: cfg.AuthPass,
-	}, true
-}
-
-// 更新代理账号或口令后，旧链接无法下载含新凭据的配置。
-func clashAToken(key string, proxy clashAProxy) string {
-	mac := hmac.New(sha256.New, []byte(key))
-	_, _ = fmt.Fprintf(mac, "flapp-clash-a:%q:%q", proxy.Username, proxy.Password)
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

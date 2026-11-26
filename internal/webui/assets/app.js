@@ -39,7 +39,7 @@ async function api(path, opts = {}) {
 function showLogin() {
   $("#login").classList.remove("hidden");
   $("#app").classList.add("hidden");
-  clearClashALink();
+  clearExportLink();
 }
 function showApp() {
   $("#login").classList.add("hidden");
@@ -197,7 +197,7 @@ function renderEntry() {
   $("#entryAAddr").textContent = entryURL(pa);
   $("#entryBAddr").textContent = entryURL(pb);
   $("#entryHint").textContent = `地址取自${(i.host || "").trim() ? "「对外地址」设置" : "当前浏览器地址"}，可在「代理入口」页改成域名`;
-  renderClashAExport();
+  renderExportLinks();
 }
 
 $("#togglePass").addEventListener("click", () => {
@@ -239,53 +239,72 @@ document.addEventListener("click", async (e) => {
   else toast("复制失败，请手动选中", true);
 });
 
-let clashAExportPending = false;
-function clearClashALink() {
-  const link = $("#clashALink");
+let exportPending = false;
+const exportEnabled = (port) => !!STATE?.inbound?.export?.[`enabled_${port}`];
+
+function clearExportLink() {
+  const link = $("#exportLink");
+  if (!link) return;
   link.value = "";
   link.classList.add("hidden");
 }
 
-function renderClashAExport() {
-  const enabled = STATE?.inbound?.clash_a_enabled;
-  $("#copyClashA").disabled = clashAExportPending;
-  $("#revokeClashA").disabled = clashAExportPending || !enabled;
-  if (!enabled) clearClashALink();
+function renderExportLinks() {
+  $$("[data-export]").forEach((b) => { b.disabled = exportPending; });
+  $$("[data-revoke]").forEach((b) => { b.disabled = exportPending || !exportEnabled(b.dataset.revoke); });
+  const name = $("#exportName");
+  if (name && document.activeElement !== name) name.value = STATE?.inbound?.export?.name || "";
+  if (!exportEnabled("a") && !exportEnabled("b")) clearExportLink();
 }
 
-async function changeClashAExport(enabled) {
-  clashAExportPending = true;
-  clearClashALink();
-  renderClashAExport();
+async function changeExport(port, enable) {
+  exportPending = true;
+  clearExportLink();
+  renderExportLinks();
   try {
-    const r = await api("/api/sub/export-a", { method: enabled ? "POST" : "DELETE" });
+    const r = await api("/api/sub/export", {
+      method: enable ? "POST" : "DELETE",
+      body: { port, name: ($("#exportName")?.value || "").trim() },
+    });
     if (!r.ok) { toast(r.error || "操作失败", true); return; }
-    STATE.inbound.clash_a_enabled = enabled;
-    if (enabled) {
-      const url = new URL(r.path, location.origin).href;
-      if (await copyText(url)) {
-        toast("已复制 A 口 Clash 订阅链接");
-      } else {
-        const link = $("#clashALink");
-        link.value = url;
-        link.classList.remove("hidden");
-        link.focus();
-        link.select();
-        toast("请手动复制已选中的订阅链接");
-      }
+    await refreshState();
+    if (!enable) { toast(`已撤销 ${port.toUpperCase()} 口链接`); return; }
+    const url = new URL(r.path, location.origin).href;
+    if (await copyText(url)) {
+      toast(`已复制 ${port.toUpperCase()} 口 Clash 链接（${r.name || ""}）`);
     } else {
-      toast("已撤销 A 口 Clash 订阅链接");
+      const link = $("#exportLink");
+      link.value = url;
+      link.classList.remove("hidden");
+      link.focus();
+      link.select();
+      toast("请手动复制已选中的链接");
     }
   } catch (err) {
     toast(err.message || "操作失败", true);
   } finally {
-    clashAExportPending = false;
-    renderClashAExport();
+    exportPending = false;
+    renderExportLinks();
   }
 }
 
-$("#copyClashA").addEventListener("click", () => changeClashAExport(true));
-$("#revokeClashA").addEventListener("click", () => changeClashAExport(false));
+document.addEventListener("click", (e) => {
+  const exp = e.target.closest("[data-export]");
+  if (exp) { changeExport(exp.dataset.export, true); return; }
+  const rev = e.target.closest("[data-revoke]");
+  if (rev) changeExport(rev.dataset.revoke, false);
+});
+
+$("#saveExportName").addEventListener("click", async () => {
+  const keep = exportEnabled("a") || exportEnabled("b");
+  const r = await api("/api/sub/export", {
+    method: keep ? "POST" : "DELETE",
+    body: { port: keep ? (exportEnabled("a") ? "a" : "b") : "a", name: ($("#exportName").value || "").trim() },
+  });
+  $("#saveExportName").textContent = r.ok ? "已保存" : "失败";
+  setTimeout(() => { $("#saveExportName").textContent = "保存"; }, 1500);
+  if (r.ok) { await refreshState(); toast("备注名已保存，已分发的链接仍然有效"); }
+});
 
 function renderOverview() {
   const a = STATE.account || {};
