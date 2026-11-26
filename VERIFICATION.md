@@ -845,3 +845,64 @@ health_b  ok 255ms  CHAIN 自动最快 → clean
 nodes=73  chain exit=clean
 7890 -> SG      7891 -> US
 ```
+
+## 25. A 口 Clash 订阅链接（2026-11-26 12:45）
+
+### 25.1 需求
+
+在 Clash 客户端里直接导入使用 A 口（自动最低延迟），而不是手动填 `IP:端口` 和口令。
+
+### 25.2 实现
+
+| 接口 | 方法 | 作用 |
+|---|---|---|
+| `/api/sub/export-a` | POST | 开启导出，返回下载路径 `/sub/<token>`（复用已有密钥；无密钥时生成 32 字节随机密钥） |
+| `/api/sub/export-a` | DELETE | 撤销：清空密钥，所有旧链接立即 404 |
+| `/sub/{token}` | GET | 返回 Clash YAML（单个节点 + 一个 select 组 + `MATCH` 规则） |
+
+关键设计：
+
+- **token 由代理账号/口令做 HMAC**（`flapp-clash-a:<user>:<pass>` + 32 字节密钥，见 config.json）。
+  因此改口令后旧链接自动失效，不必额外维护映射表；
+- **不校验后台会话**：Clash 客户端无法带登录 Cookie。凭据安全由高熵 token 承担（同订阅链接模型）；
+- **节点内容即对外地址 + A 口端口 + 账号口令**，`PublicHost` 留空时回退请求的 Host（去掉端口）；
+- 拒绝不可用配置：`0.0.0.0`、非法域名、端口越界、账号或口令为空都返回 400；
+- POST 强制 `application/json`，避免被跨站表单直接触发（415）；
+- 响应 `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`。
+
+### 25.3 单元测试
+
+`internal/webui/clash_export_test.go`（9 个用例，全部通过）：对外地址优先/回退请求 Host、
+拒绝不可用配置、token 稳定且随密钥/口令变化、下载内容与 Content-Type、
+错误 token/空 token/已撤销均 404、改口令后旧链接失效、方法约束（415/405/DELETE 生效）。
+
+### 25.4 实测（真实 Clash 引擎导入）
+
+用 mihomo 自身当 Clash 客户端，配置 `proxy-providers` 指向该链接：
+
+```
+proxy-providers:
+  flapp: {type: http, url: "http://<VPS>:8080/sub/<token>", path: ./provider.yaml}
+proxy-groups:
+  - {name: SEL, type: select, use: [flapp]}
+```
+
+```
+provider.yaml 下载成功 -> name: A 口 · 自动选线  server: <VPS>  port: 7890
+客户端日志     --> www.cloudflare.com:443 match Match using SEL[A 口 · 自动选线]
+出口           ip=REDACTED_IP  loc=SG     （与 VPS 的 A 口一致）
+错误 token     404        POST 非 JSON  415
+撤销后再取     404        clash_a_enabled  false
+```
+
+验证后已撤销测试链接（token 曾出现在终端输出里，不再保留在线）。
+
+### 25.5 影响与边界
+
+| 点 | 说明 |
+|---|---|
+| 谁都能用 | 拿到链接即可下载含口令的配置，等于口令外泄；只在受控范围内分发，泄露就点「撤销」 |
+| 改口令 | 旧链接立刻失效，需要重新复制新链接给使用者 |
+| 改「对外地址」 | 会改变配置里的 server，token 不变（token 只绑定账号/口令），已下载的旧配置仍能用旧地址 |
+| 只导出 A 口 | B 口（链式）不导出：链式是给你自己编排的，随节点变化，不适合当稳定入口分发 |
+| 与「Clash 订阅拉取」的区别 | 前者是**拉进来**的节点源，本功能是**发出去**的入口，两者互不影响 |

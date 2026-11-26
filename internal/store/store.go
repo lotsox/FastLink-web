@@ -66,6 +66,7 @@ type Config struct {
 	SpeedMinutes int    `json:"speed_minutes"` // 自动测速间隔（分钟，0=关闭）
 	AuthUser     string `json:"auth_user"`
 	AuthPass     string `json:"auth_pass"`
+	ClashAKey    string `json:"clash_a_key,omitempty"` // A 口订阅的签名密钥，留空时停用
 
 	// 线路与链式
 	ExitNode   string   `json:"exit_node"`
@@ -218,11 +219,49 @@ func Save() error {
 	return saveLocked()
 }
 
+func ClashAExportKey() string {
+	mu.Lock()
+	defer mu.Unlock()
+	if current == nil {
+		return ""
+	}
+	return current.ClashAKey
+}
+
+// SetClashAExport 启用时复用现有密钥，停用后再启用会生成新密钥。
+func SetClashAExport(enabled bool) (string, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	if current == nil {
+		return "", errors.New("store not opened")
+	}
+	previous := current.ClashAKey
+	if enabled == (previous != "") {
+		return previous, nil
+	}
+	var key string
+	if enabled {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return "", err
+		}
+		key = base64.RawURLEncoding.EncodeToString(b)
+	}
+	current.ClashAKey = key
+	if err := saveLocked(); err != nil {
+		current.ClashAKey = previous
+		return "", err
+	}
+	return key, nil
+}
+
 func saveLocked() error {
 	if current == nil {
 		return errors.New("store not opened")
 	}
+	current.Mu.Lock()
 	b, err := json.MarshalIndent(current, "", "  ")
+	current.Mu.Unlock()
 	if err != nil {
 		return err
 	}

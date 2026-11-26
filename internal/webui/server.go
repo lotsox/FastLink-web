@@ -82,6 +82,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/sub/manual", s.auth(s.handleSubManual))
 	mux.HandleFunc("/api/sub/pull", s.auth(s.handleSubPull))
 	mux.HandleFunc("/api/sub/url", s.auth(s.handleSubURL))
+	mux.HandleFunc("/api/sub/export-a", s.auth(s.handleClashAExportLink))
+	mux.HandleFunc("GET /sub/{token}", s.handleClashAExport)
 	mux.HandleFunc("/api/nodes", s.auth(s.handleNodes))
 	mux.HandleFunc("/api/chain", s.auth(s.handleChain))
 	mux.HandleFunc("/api/inbound", s.auth(s.handleInbound))
@@ -243,15 +245,16 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			"auto_entry": c.ChainAutoEntry,
 		},
 		"inbound": map[string]interface{}{
-			"listen":     c.ListenAddr,
-			"host":       c.PublicHost,
-			"port":       c.ListenPort,
-			"port_b":     portB(c),
-			"user":       c.AuthUser,
-			"password":   c.AuthPass,
-			"endpoint":   fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
-			"endpoint_a": fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
-			"endpoint_b": fmt.Sprintf("%s:%d", c.ListenAddr, portB(c)),
+			"listen":          c.ListenAddr,
+			"host":            c.PublicHost,
+			"port":            c.ListenPort,
+			"port_b":          portB(c),
+			"user":            c.AuthUser,
+			"password":        c.AuthPass,
+			"endpoint":        fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
+			"endpoint_a":      fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
+			"endpoint_b":      fmt.Sprintf("%s:%d", c.ListenAddr, portB(c)),
+			"clash_a_enabled": store.ClashAExportKey() != "",
 		},
 		"routes": routes,
 		"engine": map[string]interface{}{
@@ -787,11 +790,13 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 只有影响监听/鉴权的字段变了才重启内核；只改「对外地址」不该打断连接
+	s.cfg.Mu.Lock()
 	needRestart := s.cfg.ListenAddr != in.Listen || s.cfg.ListenPort != in.Port ||
 		s.cfg.ListenPortB != in.PortB || s.cfg.AuthUser != in.User || s.cfg.AuthPass != in.Pass
 	s.cfg.ListenAddr, s.cfg.ListenPort, s.cfg.ListenPortB = in.Listen, in.Port, in.PortB
 	s.cfg.PublicHost = strings.TrimSpace(in.Host)
 	s.cfg.AuthUser, s.cfg.AuthPass = in.User, in.Pass
+	s.cfg.Mu.Unlock()
 	_ = store.Save()
 	msg := "已保存"
 	if needRestart && s.eng.Status().Running {

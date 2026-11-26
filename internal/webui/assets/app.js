@@ -39,6 +39,7 @@ async function api(path, opts = {}) {
 function showLogin() {
   $("#login").classList.remove("hidden");
   $("#app").classList.add("hidden");
+  clearClashALink();
 }
 function showApp() {
   $("#login").classList.add("hidden");
@@ -196,6 +197,7 @@ function renderEntry() {
   $("#entryAAddr").textContent = entryURL(pa);
   $("#entryBAddr").textContent = entryURL(pb);
   $("#entryHint").textContent = `地址取自${(i.host || "").trim() ? "「对外地址」设置" : "当前浏览器地址"}，可在「代理入口」页改成域名`;
+  renderClashAExport();
 }
 
 $("#togglePass").addEventListener("click", () => {
@@ -204,26 +206,86 @@ $("#togglePass").addEventListener("click", () => {
   renderEntry();
 });
 
-document.addEventListener("click", async (e) => {
-  const btn = e.target.closest("[data-copy]");
-  if (!btn) return;
-  const i = STATE.inbound || {};
-  const port = btn.dataset.copy === "a" ? (i.port || 7890) : (i.port_b || (i.port || 7890) + 1);
-  const text = entryURL(port, true);
+async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast("已复制 " + (btn.dataset.copy === "a" ? "A" : "B") + " 口地址");
-  } catch (err) {
+    return true;
+  } catch {
+    const focused = document.activeElement;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand("copy"); toast("已复制"); } catch (e2) { toast("复制失败，请手动选中", true); }
-    ta.remove();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+      focused?.focus();
+    }
   }
+}
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-copy]");
+  if (!btn) return;
+  const i = STATE.inbound || {};
+  const isA = btn.dataset.copy === "a";
+  const port = isA ? (i.port || 7890) : (i.port_b || (i.port || 7890) + 1);
+  if (await copyText(entryURL(port, true))) toast(`已复制 ${isA ? "A" : "B"} 口地址`);
+  else toast("复制失败，请手动选中", true);
 });
+
+let clashAExportPending = false;
+function clearClashALink() {
+  const link = $("#clashALink");
+  link.value = "";
+  link.classList.add("hidden");
+}
+
+function renderClashAExport() {
+  const enabled = STATE?.inbound?.clash_a_enabled;
+  $("#copyClashA").disabled = clashAExportPending;
+  $("#revokeClashA").disabled = clashAExportPending || !enabled;
+  if (!enabled) clearClashALink();
+}
+
+async function changeClashAExport(enabled) {
+  clashAExportPending = true;
+  clearClashALink();
+  renderClashAExport();
+  try {
+    const r = await api("/api/sub/export-a", { method: enabled ? "POST" : "DELETE" });
+    if (!r.ok) { toast(r.error || "操作失败", true); return; }
+    STATE.inbound.clash_a_enabled = enabled;
+    if (enabled) {
+      const url = new URL(r.path, location.origin).href;
+      if (await copyText(url)) {
+        toast("已复制 A 口 Clash 订阅链接");
+      } else {
+        const link = $("#clashALink");
+        link.value = url;
+        link.classList.remove("hidden");
+        link.focus();
+        link.select();
+        toast("请手动复制已选中的订阅链接");
+      }
+    } else {
+      toast("已撤销 A 口 Clash 订阅链接");
+    }
+  } catch (err) {
+    toast(err.message || "操作失败", true);
+  } finally {
+    clashAExportPending = false;
+    renderClashAExport();
+  }
+}
+
+$("#copyClashA").addEventListener("click", () => changeClashAExport(true));
+$("#revokeClashA").addEventListener("click", () => changeClashAExport(false));
 
 function renderOverview() {
   const a = STATE.account || {};
