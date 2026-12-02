@@ -85,6 +85,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/sub/export", s.auth(s.handleClashExportLink))
 	mux.HandleFunc("GET /sub/{port}/{token}", s.handleClashExport)
 	mux.HandleFunc("/api/nodes", s.auth(s.handleNodes))
+	mux.HandleFunc("/api/nodes/custom", s.auth(s.handleCustomNode))
+	mux.HandleFunc("/api/nodes/clash", s.auth(s.handleNodesClash))
 	mux.HandleFunc("/api/chain", s.auth(s.handleChain))
 	mux.HandleFunc("/api/inbound", s.auth(s.handleInbound))
 	mux.HandleFunc("/api/engine", s.auth(s.handleEngine))
@@ -658,10 +660,12 @@ func mergeCustomNodes(c *store.Config, fresh []store.Node) []store.Node {
 	out := make([]store.Node, 0, len(fresh)+4)
 	out = append(out, fresh...)
 	for _, n := range c.Nodes {
-		if inFresh[n.Name] || !referenced[n.Name] {
+		if inFresh[n.Name] {
 			continue
 		}
-		out = append(out, n)
+		if n.Custom || referenced[n.Name] {
+			out = append(out, n)
+		}
 	}
 	return out
 }

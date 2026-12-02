@@ -13,12 +13,13 @@ import (
 	"sync"
 )
 
-// Node 是订阅里解析出来的一个代理节点（保留 mihomo 原生字段）
+// Node 是订阅里解析出来或用户自定义的代理节点（保留 mihomo 原生字段）
 type Node struct {
 	Name   string                 `json:"name"`
 	Type   string                 `json:"type"`
 	Server string                 `json:"server"`
 	Port   int                    `json:"port"`
+	Custom bool                   `json:"custom,omitempty"`
 	Raw    map[string]interface{} `json:"raw"`
 }
 
@@ -183,6 +184,11 @@ func defaults(c *Config) {
 	}
 	if c.CorePath == "" {
 		c.CorePath = filepath.Join(dataDir, "core", coreFileName())
+	} else if _, err := os.Stat(c.CorePath); err != nil {
+		localCore := filepath.Join(dataDir, "core", coreFileName())
+		if _, lerr := os.Stat(localCore); lerr == nil {
+			c.CorePath = localCore
+		}
 	}
 }
 

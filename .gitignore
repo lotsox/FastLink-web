@@ -3,6 +3,7 @@ data/
 
 # 构建产物
 dist/
+/flapp-web
 *.exe
 *.zip
 

@@ -70,7 +70,6 @@ async function refreshState() {
   const s = await api("/api/state");
   if (!s.ok) return;
   STATE = s;
-  // 单个渲染块出错不应让整页空白（例如某个元素缺失）
   for (const fn of [renderEntry, renderOverview, renderNodes, renderChain, renderInbound]) {
     try { fn(); } catch (e) { console.error("render failed:", e); }
   }
@@ -93,7 +92,7 @@ function clashAutoWanted(state) {
   if (!url) return false;
   const last = Number(lsGet(CLASH_LS.last, "0") || 0);
   const empty = !state || !(state.nodes || []).length;
-  if (empty) return true;                       // 没节点，直接拉
+  if (empty) return true;
   return Date.now() - last > CLASH_AUTO_HOURS * 3600e3;
 }
 
@@ -123,11 +122,10 @@ async function clashPull(silent) {
 
 let CLASH_INITED = false;
 function initClash(state) {
-  if (CLASH_INITED) return; // 只在页面加载后跑一次，避免每 15 秒轮询触发自动拉取
+  if (CLASH_INITED) return;
   CLASH_INITED = true;
-  // 浏览器里存着就优先用；换浏览器时退回服务端保存的地址
   const local = lsGet(CLASH_LS.url, "");
-  const url = local || (state && state.sub_url) || "";
+  const url = local || (state && state.sub_url) || (state && state.panel && state.panel.sub_url) || "";
   if (url && !$("#clashUrl").value) $("#clashUrl").value = url;
   $("#clashAuto").checked = lsGet(CLASH_LS.auto, "0") === "1";
   const keep = lsGet(CLASH_LS.keep, "1") === "1";
@@ -329,8 +327,11 @@ function renderOverview() {
     <div><span>控制接口</span><b class="mono">${esc(STATE.engine.api || "")}</b></div>
     <div><span>错误</span><b>${esc(e.last_error || "—")}</b></div>`;
   $("#engineDot").className = "dot " + (e.running ? "on" : "off");
+  const pill = $("#engineStatusPill");
+  const stText = $("#engineStatusText");
+  if (pill) pill.className = "status-pill " + (e.running ? "on" : "off");
+  if (stText) stText.textContent = e.running ? "运行中" : "已停止";
 
-  // —— 当前出口：A/B 两个端口各一行，含各自延迟 ——
   const chain = STATE.chain || {};
   const routes = STATE.routes || {};
   const ra = routes.a || {}, rb = routes.b || {};
@@ -373,26 +374,37 @@ function renderOverview() {
   setVal("#panelEmail", (STATE.panel && STATE.panel.email) || "");
 }
 
+// ---------- 节点列表与排序 ----------
 let SORT_DIR = 0; // 0=原始顺序，1=延迟升序，-1=延迟降序
 function delayOf(name) {
   const d = (STATE.delays || {})[name];
   return (d === undefined || d <= 0) ? null : d;
 }
-function renderNodes() {
+function getFilteredNodes() {
   const kw = ($("#nodeSearch").value || "").toLowerCase();
-  const delays = STATE.delays || {};
-  const sh = $("#speedHours");
-  if (sh && STATE.speed_hours !== undefined && document.activeElement !== sh) sh.value = STATE.speed_hours;
   let rows = (STATE.nodes || []).filter((n) =>
-    !kw || n.name.toLowerCase().includes(kw) || (n.server || "").toLowerCase().includes(kw));
+    !kw || n.name.toLowerCase().includes(kw) || (n.server || "").toLowerCase().includes(kw) || (n.type || "").toLowerCase().includes(kw));
   if (SORT_DIR !== 0) {
     rows = rows.slice().sort((x, y) => {
       const dx = delayOf(x.name), dy = delayOf(y.name);
       if (dx === null && dy === null) return x.name.localeCompare(y.name);
-      if (dx === null) return 1;   // 未测/失败的永远排最后
+      if (dx === null) return 1;
       if (dy === null) return -1;
       return SORT_DIR === 1 ? dx - dy : dy - dx;
     });
+  }
+  return rows;
+}
+function renderNodes() {
+  const delays = STATE.delays || {};
+  const sh = $("#speedHours");
+  if (sh && STATE.speed_hours !== undefined && document.activeElement !== sh) sh.value = STATE.speed_hours;
+  const rows = getFilteredNodes();
+  LAST_NODES = rows;
+  const countBadge = $("#nodeCountBadge");
+  if (countBadge) {
+    const total = (STATE.nodes || []).length;
+    countBadge.textContent = rows.length === total ? `${total} 个节点` : `${rows.length} / ${total} 个节点`;
   }
   const wrap = document.querySelector(".table-wrap");
   const top = wrap ? wrap.scrollTop : 0;
@@ -402,17 +414,25 @@ function renderNodes() {
     const dcls = d === undefined ? "" : (d > 0 ? (d < 500 ? " ok" : " warn") : " bad");
     const isA = (STATE.routes || {}).a && STATE.routes.a.now === n.name;
     const isB = (STATE.chain || {}).auto_entry && (STATE.routes || {}).b && STATE.routes.b.entry_now === n.name;
-    const tag = isA ? ' <span class="tag">A口</span>' : (isB ? ' <span class="tag">B入口</span>' : "");
+    const routeTag = isA ? '<span class="tag route-a">A口</span>' : (isB ? '<span class="tag route-b">B入口</span>' : "");
+    const customTag = n.custom ? '<span class="tag custom">自建</span>' : "";
+    const customBtns = n.custom
+      ? `<button class="mini" data-act="edit">编辑</button><button class="mini danger" data-act="delete">删除</button>`
+      : "";
     return `
       <tr data-name="${escAttr(n.name)}">
-        <td>${esc(n.name)}${tag}</td>
-        <td><span class="tag">${esc(n.type)}</span></td>
+        <td><span class="node-name-cell">${esc(n.name)}${customTag}${routeTag}</span></td>
+        <td><span class="tag proto">${esc(n.type)}</span></td>
         <td class="mono">${esc(n.server)}:${n.port}</td>
         <td class="delay${dcls}" data-delay="${escAttr(n.name)}">${dtxt}</td>
         <td>
-          <button class="mini" data-act="exit">设为出口</button>
-          <button class="mini" data-act="entry">加入入口</button>
-          <button class="mini" data-act="test">测速</button>
+          <span class="act-cell">
+            <button class="mini" data-act="exit">设为出口</button>
+            <button class="mini" data-act="entry">加入入口</button>
+            <button class="mini" data-act="test">测速</button>
+            <button class="mini" data-act="clash">Clash</button>
+            ${customBtns}
+          </span>
         </td>
       </tr>`;
   }).join("");
@@ -441,6 +461,22 @@ $("#nodeTable").addEventListener("click", async (e) => {
     const opt = Array.from($("#entrySelect").options).find((o) => o.value === name);
     if (opt) opt.selected = true;
     toast("已加入入口：" + name);
+    return;
+  }
+  if (act === "clash") {
+    openClashExportModal("single", name);
+    return;
+  }
+  if (act === "edit") {
+    await openEditCustomNode(name);
+    return;
+  }
+  if (act === "delete") {
+    confirmAction(`确定要删除自建节点「${name}」吗？删除后将无法恢复。`, async () => {
+      const r = await api("/api/nodes/custom", { method: "DELETE", body: { name } });
+      if (r.ok) { toast("已删除节点：" + name); await refreshState(); }
+      else toast(r.error || "删除失败", true);
+    });
   }
 });
 
@@ -474,6 +510,388 @@ $("#testAll").addEventListener("click", async () => {
 });
 $("#nodeSearch").addEventListener("input", renderNodes);
 
+// ---------- 自定义节点弹窗（/api/nodes/custom） ----------
+let CUSTOM_MODE = "form";
+let EDIT_ORIGINAL_NAME = null;
+
+const PROTO_FIELDS = {
+  socks5: ["username", "password", "sni"],
+  http: ["username", "password", "sni"],
+  ss: ["cipher", "password"],
+  vmess: ["uuid", "cipher", "alterId", "network", "sni", "fingerprint"],
+  vless: ["uuid", "flow", "network", "sni", "fingerprint", "alpn", "reality_pk", "reality_sid"],
+  trojan: ["password", "network", "sni", "fingerprint", "alpn", "reality_pk", "reality_sid"],
+  hysteria2: ["password", "sni", "alpn", "fingerprint", "obfs", "obfs_password"],
+  tuic: ["uuid", "password", "sni", "alpn", "congestion", "udp_relay"],
+  anytls: ["password", "sni", "alpn", "fingerprint"],
+};
+
+const FIELD_DEFS = {
+  username: { label: "用户名 (username)", placeholder: "可选" },
+  password: { label: "密码 (password)", placeholder: "密码 / 密钥" },
+  uuid: { label: "UUID", placeholder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" },
+  cipher: { label: "加密方式 (cipher)", placeholder: "aes-256-gcm / auto" },
+  alterId: { label: "AlterId", type: "number", placeholder: "0" },
+  sni: { label: "SNI / Servername", placeholder: "example.com" },
+  fingerprint: { label: "指纹 (client-fingerprint)", placeholder: "chrome / ios / randomized" },
+  alpn: { label: "ALPN（逗号分隔）", placeholder: "h2,http/1.1" },
+  flow: { label: "Flow", placeholder: "xtls-rprx-vision" },
+  network: { label: "传输协议 (network)", type: "select", options: ["tcp", "ws", "grpc"] },
+  ws_path: { label: "WebSocket Path", placeholder: "/ws" },
+  ws_host: { label: "WebSocket Host", placeholder: "example.com" },
+  grpc_service: { label: "gRPC Service Name", placeholder: "GunService" },
+  reality_pk: { label: "Reality Public Key", placeholder: "public-key" },
+  reality_sid: { label: "Reality Short ID", placeholder: "short-id" },
+  obfs: { label: "混淆 (obfs)", type: "select", options: ["", "salamander"] },
+  obfs_password: { label: "混淆密码 (obfs-password)", placeholder: "可选" },
+  congestion: { label: "拥塞控制 (congestion-controller)", type: "select", options: ["cubic", "bbr", "new_reno"] },
+  udp_relay: { label: "UDP 转发模式 (udp-relay-mode)", type: "select", options: ["native", "quic"] },
+};
+
+function renderDynamicFields(raw = {}) {
+  const proto = $("#cnType").value;
+  const baseKeys = (PROTO_FIELDS[proto] || []).slice();
+  const net = raw.network || ($("#cnf_network")?.value) || "tcp";
+  if (baseKeys.includes("network")) {
+    if (net === "ws") baseKeys.push("ws_path", "ws_host");
+    else if (net === "grpc") baseKeys.push("grpc_service");
+  }
+
+  const alwaysTls = proto === "hysteria2" || proto === "tuic";
+  const noTls = proto === "ss";
+  $("#cnTlsWrap").classList.toggle("hidden", noTls || alwaysTls);
+  $("#cnSkipCertWrap").classList.toggle("hidden", noTls);
+
+  const prevVals = {};
+  $$("#cnDynamicFields [data-key]").forEach((el) => { prevVals[el.dataset.key] = el.value; });
+
+  const valFor = (k) => {
+    if (k in prevVals && Object.keys(raw).length === 0) return prevVals[k];
+    if (k === "sni") return raw.sni ?? raw.servername ?? "";
+    if (k === "fingerprint") return raw["client-fingerprint"] ?? "";
+    if (k === "alpn") return Array.isArray(raw.alpn) ? raw.alpn.join(",") : (raw.alpn ?? "");
+    if (k === "ws_path") return raw["ws-opts"]?.path ?? "";
+    if (k === "ws_host") return raw["ws-opts"]?.headers?.Host ?? "";
+    if (k === "grpc_service") return raw["grpc-opts"]?.["grpc-service-name"] ?? "";
+    if (k === "reality_pk") return raw["reality-opts"]?.["public-key"] ?? "";
+    if (k === "reality_sid") return raw["reality-opts"]?.["short-id"] ?? "";
+    if (k === "obfs_password") return raw["obfs-password"] ?? "";
+    if (k === "congestion") return raw["congestion-controller"] ?? "bbr";
+    if (k === "udp_relay") return raw["udp-relay-mode"] ?? "native";
+    if (k === "network") return raw.network ?? "tcp";
+    if (k === "cipher") return raw.cipher ?? (proto === "vmess" ? "auto" : "aes-256-gcm");
+    return raw[k] ?? "";
+  };
+
+  $("#cnDynamicFields").innerHTML = baseKeys.map((k) => {
+    const def = FIELD_DEFS[k] || { label: k, placeholder: "" };
+    const v = valFor(k);
+    if (def.type === "select") {
+      const opts = def.options.map((o) =>
+        `<option value="${escAttr(o)}" ${String(v) === o ? "selected" : ""}>${esc(o || "（无）")}</option>`
+      ).join("");
+      return `<label>${esc(def.label)}<select id="cnf_${k}" data-key="${k}">${opts}</select></label>`;
+    }
+    const type = def.type === "number" ? "number" : "text";
+    return `<label>${esc(def.label)}<input id="cnf_${k}" data-key="${k}" type="${type}" value="${escAttr(v)}" placeholder="${escAttr(def.placeholder || "")}"></label>`;
+  }).join("");
+
+  const netEl = $("#cnf_network");
+  if (netEl) {
+    netEl.addEventListener("change", () => renderDynamicFields({}));
+  }
+}
+
+$("#cnType").addEventListener("change", () => renderDynamicFields({}));
+
+function setCustomMode(mode) {
+  CUSTOM_MODE = mode;
+  $$("#customModeTabs button").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  $$(".custom-pane").forEach((p) => p.classList.toggle("active", p.id === "customMode-" + mode));
+  $("#customModalErr").textContent = "";
+}
+
+$$("#customModeTabs button").forEach((b) => {
+  b.addEventListener("click", () => {
+    if (EDIT_ORIGINAL_NAME && b.dataset.mode !== "form") return;
+    setCustomMode(b.dataset.mode);
+  });
+});
+
+function openAddCustomModal() {
+  EDIT_ORIGINAL_NAME = null;
+  $("#customModalTitle").textContent = "添加自定义节点";
+  $("#customModeTabs").classList.remove("hidden");
+  setCustomMode("form");
+  $("#cnName").value = "";
+  $("#cnType").value = "vless";
+  $("#cnServer").value = "";
+  $("#cnPort").value = "443";
+  $("#cnTls").checked = true;
+  $("#cnSkipCert").checked = false;
+  $("#cnUdp").checked = true;
+  $("#cnLinksText").value = "";
+  $("#cnYamlText").value = "";
+  $("#customModalErr").textContent = "";
+  renderDynamicFields({});
+  $("#customModal").classList.remove("hidden");
+}
+
+async function openEditCustomNode(name) {
+  let node = (STATE.nodes || []).find((x) => x.name === name);
+  if (!node || !node.raw) {
+    const res = await api("/api/nodes");
+    if (res.ok && Array.isArray(res.nodes)) {
+      node = res.nodes.find((x) => x.name === name) || node;
+    }
+  }
+  const raw = (node && node.raw) ? node.raw : (node || {});
+  EDIT_ORIGINAL_NAME = name;
+  $("#customModalTitle").textContent = `编辑自建节点：${name}`;
+  $("#customModeTabs").classList.add("hidden");
+  setCustomMode("form");
+  $("#cnName").value = raw.name || node?.name || "";
+  $("#cnType").value = raw.type || node?.type || "socks5";
+  $("#cnServer").value = raw.server || node?.server || "";
+  $("#cnPort").value = raw.port || node?.port || "";
+  $("#cnTls").checked = !!raw.tls;
+  $("#cnSkipCert").checked = !!raw["skip-cert-verify"];
+  $("#cnUdp").checked = raw.udp !== false;
+  $("#customModalErr").textContent = "";
+  renderDynamicFields(raw);
+  $("#customModal").classList.remove("hidden");
+}
+
+function closeCustomModal() {
+  $("#customModal").classList.add("hidden");
+}
+$("#openCustomModal").addEventListener("click", openAddCustomModal);
+$("#closeCustomModal").addEventListener("click", closeCustomModal);
+$("#cancelCustomModal").addEventListener("click", closeCustomModal);
+
+function buildCustomNodeFromForm() {
+  const name = $("#cnName").value.trim();
+  const type = $("#cnType").value;
+  const server = $("#cnServer").value.trim();
+  const port = Number($("#cnPort").value);
+  if (!name) throw new Error("请填写节点名称");
+  if (!server) throw new Error("请填写服务器地址");
+  if (!port || port < 1 || port > 65535) throw new Error("请填写有效的端口 (1-65535)");
+
+  const node = { name, type, server, port, udp: $("#cnUdp").checked };
+  if (type !== "ss") {
+    if (type !== "hysteria2" && type !== "tuic" && $("#cnTls").checked) node.tls = true;
+    if ($("#cnSkipCert").checked) node["skip-cert-verify"] = true;
+  }
+
+  const getF = (k) => ($("#cnf_" + k)?.value ?? "").trim();
+  const fields = PROTO_FIELDS[type] || [];
+  if (fields.includes("username") && getF("username")) node.username = getF("username");
+  if (fields.includes("password") && getF("password")) node.password = getF("password");
+  if (fields.includes("uuid") && getF("uuid")) node.uuid = getF("uuid");
+  if (fields.includes("cipher") && getF("cipher")) node.cipher = getF("cipher");
+  if (fields.includes("alterId") && getF("alterId") !== "") node.alterId = Number(getF("alterId"));
+  if (fields.includes("flow") && getF("flow")) node.flow = getF("flow");
+  if (fields.includes("fingerprint") && getF("fingerprint")) node["client-fingerprint"] = getF("fingerprint");
+  if (fields.includes("alpn") && getF("alpn")) {
+    node.alpn = getF("alpn").split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  if (fields.includes("sni") && getF("sni")) {
+    if (type === "vmess" || type === "vless") node.servername = getF("sni");
+    else node.sni = getF("sni");
+  }
+  if (fields.includes("network")) {
+    const net = getF("network") || "tcp";
+    node.network = net;
+    if (net === "ws") {
+      const wsOpts = {};
+      if (getF("ws_path")) wsOpts.path = getF("ws_path");
+      if (getF("ws_host")) wsOpts.headers = { Host: getF("ws_host") };
+      if (Object.keys(wsOpts).length) node["ws-opts"] = wsOpts;
+    } else if (net === "grpc" && getF("grpc_service")) {
+      node["grpc-opts"] = { "grpc-service-name": getF("grpc_service") };
+    }
+  }
+  if (fields.includes("reality_pk") && getF("reality_pk")) {
+    node["reality-opts"] = { "public-key": getF("reality_pk") };
+    if (getF("reality_sid")) node["reality-opts"]["short-id"] = getF("reality_sid");
+  }
+  if (fields.includes("obfs") && getF("obfs")) {
+    node.obfs = getF("obfs");
+    if (getF("obfs_password")) node["obfs-password"] = getF("obfs_password");
+  }
+  if (fields.includes("congestion") && getF("congestion")) node["congestion-controller"] = getF("congestion");
+  if (fields.includes("udp_relay") && getF("udp_relay")) node["udp-relay-mode"] = getF("udp_relay");
+
+  return node;
+}
+
+$("#submitCustomModal").addEventListener("click", async () => {
+  const errEl = $("#customModalErr");
+  errEl.textContent = "";
+  const btn = $("#submitCustomModal");
+  btn.disabled = true;
+  try {
+    let r;
+    if (EDIT_ORIGINAL_NAME) {
+      const node = buildCustomNodeFromForm();
+      r = await api("/api/nodes/custom", {
+        method: "PUT",
+        body: { original_name: EDIT_ORIGINAL_NAME, name: EDIT_ORIGINAL_NAME, node },
+      });
+    } else if (CUSTOM_MODE === "form") {
+      const node = buildCustomNodeFromForm();
+      r = await api("/api/nodes/custom", { method: "POST", body: { mode: "form", node } });
+    } else if (CUSTOM_MODE === "links") {
+      const text = $("#cnLinksText").value.trim();
+      if (!text) throw new Error("请粘贴至少一条分享链接");
+      r = await api("/api/nodes/custom", { method: "POST", body: { mode: "links", text } });
+    } else {
+      const text = $("#cnYamlText").value.trim();
+      if (!text) throw new Error("请粘贴 Clash YAML 片段");
+      r = await api("/api/nodes/custom", { method: "POST", body: { mode: "yaml", text } });
+    }
+    if (!r.ok) {
+      errEl.textContent = r.error || "保存失败";
+      return;
+    }
+    closeCustomModal();
+    toast(EDIT_ORIGINAL_NAME ? "自建节点已更新" : `已添加自定义节点${r.added ? "（" + r.added + " 个）" : ""}`);
+    await refreshState();
+  } catch (err) {
+    errEl.textContent = err.message || String(err);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------- 导出 Clash YAML 弹窗（/api/nodes/clash） ----------
+let CLASH_SINGLE_NAME = "";
+
+function setSingleScopeOption(name) {
+  const sel = $("#clashExportScope");
+  let opt = sel.querySelector('option[value="single"]');
+  if (name) {
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = "single";
+      sel.appendChild(opt);
+    }
+    opt.textContent = `当前节点：${name}`;
+    sel.value = "single";
+  } else if (opt) {
+    opt.remove();
+  }
+}
+
+async function fetchClashExport() {
+  const scope = $("#clashExportScope").value;
+  const groupName = ($("#clashGroupName").value || "Flapp").trim() || "Flapp";
+  const body = { scope, group_name: groupName };
+  if (scope === "custom") body.custom_only = true;
+  if (scope === "filtered") body.names = getFilteredNodes().map((n) => n.name);
+  if (scope === "single" && CLASH_SINGLE_NAME) body.names = [CLASH_SINGLE_NAME];
+
+  $("#clashYamlPreview").textContent = "正在生成 Clash 配置…";
+  $("#clashExportMeta").textContent = "";
+  try {
+    const res = await fetch("/api/nodes/clash", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) { showLogin(); return; }
+    const ct = res.headers.get("Content-Type") || "";
+    if (ct.includes("application/json")) {
+      const data = await res.json();
+      if (!data.ok) {
+        $("#clashYamlPreview").textContent = data.error || "生成失败";
+        return;
+      }
+      $("#clashYamlPreview").textContent = data.yaml || "";
+      $("#clashExportMeta").textContent = data.count !== undefined ? `共 ${data.count} 个节点` : "";
+    } else {
+      const txt = await res.text();
+      if (!res.ok) { $("#clashYamlPreview").textContent = txt || "生成失败"; return; }
+      $("#clashYamlPreview").textContent = txt;
+    }
+  } catch (err) {
+    $("#clashYamlPreview").textContent = "请求失败：" + (err.message || err);
+  }
+}
+
+function openClashExportModal(scope = "all", singleName = "") {
+  CLASH_SINGLE_NAME = singleName || "";
+  setSingleScopeOption(CLASH_SINGLE_NAME);
+  if (!CLASH_SINGLE_NAME) $("#clashExportScope").value = scope;
+  $("#clashExportModal").classList.remove("hidden");
+  fetchClashExport();
+}
+
+function closeClashExportModal() {
+  $("#clashExportModal").classList.add("hidden");
+}
+$("#openClashExportModal").addEventListener("click", () => openClashExportModal("all"));
+$("#closeClashExportModal").addEventListener("click", closeClashExportModal);
+$("#closeClashExportFoot").addEventListener("click", closeClashExportModal);
+$("#clashExportScope").addEventListener("change", fetchClashExport);
+$("#refreshClashExport").addEventListener("click", fetchClashExport);
+
+$("#copyClashYaml").addEventListener("click", async () => {
+  const txt = $("#clashYamlPreview").textContent;
+  if (!txt || txt.startsWith("正在生成")) return;
+  if (await copyText(txt)) toast("已复制 Clash YAML");
+  else toast("复制失败，请手动选中复制", true);
+});
+
+$("#downloadClashYaml").addEventListener("click", () => {
+  const txt = $("#clashYamlPreview").textContent;
+  if (!txt || txt.startsWith("正在生成")) return;
+  const blob = new Blob([txt], { type: "text/yaml;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  const name = ($("#clashGroupName").value || "flapp").trim().replace(/[^\w\-.]+/g, "_") || "flapp";
+  a.download = `${name}.yaml`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+// ---------- 通用确认弹窗 ----------
+let CONFIRM_CB = null;
+function confirmAction(message, onOk) {
+  CONFIRM_CB = onOk;
+  $("#confirmMessage").textContent = message;
+  $("#confirmModal").classList.remove("hidden");
+}
+function closeConfirmModal() {
+  $("#confirmModal").classList.add("hidden");
+  CONFIRM_CB = null;
+}
+$("#closeConfirmModal").addEventListener("click", closeConfirmModal);
+$("#cancelConfirmModal").addEventListener("click", closeConfirmModal);
+$("#okConfirmModal").addEventListener("click", async () => {
+  const cb = CONFIRM_CB;
+  closeConfirmModal();
+  if (cb) await cb();
+});
+
+// 点击遮罩或 Esc 关闭弹窗
+[$("#customModal"), $("#clashExportModal"), $("#confirmModal")].forEach((m) => {
+  m.addEventListener("click", (e) => {
+    if (e.target === m) m.classList.add("hidden");
+  });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    $("#customModal").classList.add("hidden");
+    $("#clashExportModal").classList.add("hidden");
+    $("#confirmModal").classList.add("hidden");
+  }
+});
+
+// ---------- 链式代理 ----------
 function renderChain() {
   const names = (STATE.nodes || []).map((n) => n.name);
   const chain = STATE.chain || {};
@@ -506,6 +924,7 @@ $("#saveChain").addEventListener("click", async () => {
   if (r.ok) { await refreshState(); toast(r.message); }
 });
 
+// ---------- 代理入口与修改密码 ----------
 function renderInbound() {
   const i = STATE.inbound || {};
   const host = entryHost();
@@ -549,6 +968,7 @@ $("#savePw").addEventListener("click", async () => {
   $("#pwMsg").textContent = r.ok ? "已修改" : (r.error || "失败");
 });
 
+// ---------- 概览动作 ----------
 $("#refreshSub").addEventListener("click", async () => {
   $("#refreshSub").disabled = true;
   const r = await api("/api/sub/refresh", { body: {} });
@@ -590,7 +1010,7 @@ $("#panelDiscover").addEventListener("click", async () => {
 
 $("#panelLogin").addEventListener("click", async () => {
   const btn = $("#panelLogin");
-  btn.disabled = true;                       // 防止连点：每次点击都是 6 次面板请求
+  btn.disabled = true;
   setTimeout(() => { btn.disabled = false; }, 30000);
   $("#panelMsg").textContent = "登录中…（面板不可达时最长约 45 秒）";
   const r = await api("/api/panel/login", {
@@ -613,7 +1033,6 @@ $("#panelLogin").addEventListener("click", async () => {
     $("#panelMsg").textContent = (r.error || "登录失败") + (r.hint ? "\n" + r.hint : "") + detail;
   }
 });
-
 
 $("#saveAuto").addEventListener("click", async () => {
   const hours = Number($("#subAuto").value || 0);
@@ -641,7 +1060,6 @@ async function engineAction(action) {
   else toast(r.error || "操作失败", true);
 }
 
-
 $("#importClient").addEventListener("click", async () => {
   const box = $("#clientJson");
   let payload;
@@ -653,6 +1071,7 @@ $("#importClient").addEventListener("click", async () => {
   await refreshState();
   if (r.warnings && r.warnings.length) toast(r.warnings.join("；"), true);
 });
+
 async function loadLogs() {
   const r = await api("/api/logs?n=300");
   if (r.ok) {
@@ -665,7 +1084,6 @@ $("#reloadLogs").addEventListener("click", loadLogs);
 
 function setVal(sel, v) {
   const el = document.querySelector(sel);
-  // 正在编辑的输入框不覆盖，避免 15 秒轮询把用户输入冲掉
   if (el && document.activeElement !== el) el.value = v;
 }
 
