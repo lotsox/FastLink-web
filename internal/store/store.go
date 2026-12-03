@@ -121,19 +121,22 @@ func Open(dir string) (*Config, error) {
 	path = filepath.Join(dir, "config.json")
 	cfg := &Config{}
 	b, err := os.ReadFile(path)
+	fresh := false
 	if err == nil {
 		if err := json.Unmarshal(b, cfg); err != nil {
 			return nil, err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if errors.Is(err, os.ErrNotExist) {
+		fresh = true
+	} else {
 		return nil, err
 	}
-	defaults(cfg)
+	defaults(cfg, fresh)
 	current = cfg
 	return cfg, nil
 }
 
-func defaults(c *Config) {
+func defaults(c *Config, fresh bool) {
 	if c.AdminUser == "" {
 		c.AdminUser = "admin"
 	}
@@ -155,11 +158,13 @@ func defaults(c *Config) {
 	if c.SpeedMinutes == 0 {
 		c.SpeedMinutes = 10
 	}
-	if c.AuthUser == "" {
-		c.AuthUser = "flapp"
-	}
-	if c.AuthPass == "" {
-		c.AuthPass = randToken(10)
+	if fresh {
+		if c.AuthUser == "" {
+			c.AuthUser = "flapp"
+		}
+		if c.AuthPass == "" {
+			c.AuthPass = randToken(10)
+		}
 	}
 	if c.APIAddr == "" {
 		c.APIAddr = "127.0.0.1:19090"

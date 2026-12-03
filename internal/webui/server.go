@@ -789,8 +789,8 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 	if in.Listen == "" {
 		in.Listen = "0.0.0.0"
 	}
-	if in.User == "" || in.Pass == "" {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "账号/password不能为空"})
+	if (in.User == "") != (in.Pass == "") {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "用户名和密码需同时填写，或同时留空以关闭鉴权"})
 		return
 	}
 	// 只有影响监听/鉴权的字段变了才重启内核；只改「对外地址」不该打断连接

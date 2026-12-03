@@ -115,7 +115,7 @@ func TestExportTargetRejectsUnusableConfig(t *testing.T) {
 	cases := map[string]func(*store.Config){
 		"unspecified host": func(c *store.Config) { c.PublicHost = "0.0.0.0" },
 		"invalid domain":   func(c *store.Config) { c.PublicHost = "bad host/../x" },
-		"no auth":          func(c *store.Config) { c.AuthPass = "" },
+		"partial auth":     func(c *store.Config) { c.AuthPass = "" },
 		"port out of range": func(c *store.Config) {
 			c.ListenPort = 70000
 		},
@@ -128,6 +128,21 @@ func TestExportTargetRejectsUnusableConfig(t *testing.T) {
 			}
 		})
 	}
+	t.Run("empty auth allowed", func(t *testing.T) {
+		s := newExportTestServer(t, func(c *store.Config) {
+			c.AuthUser = ""
+			c.AuthPass = ""
+		})
+		target, ok := s.exportTarget("a", "127.0.0.1:8080")
+		if !ok {
+			t.Fatal("expected empty auth target to be accepted")
+		}
+		for _, n := range target.nodes() {
+			if n.Username != "" || n.Password != "" {
+				t.Fatalf("expected empty credentials, got %+v", n)
+			}
+		}
+	})
 }
 
 func TestExportTokenDependsOnCredentialsAndPort(t *testing.T) {

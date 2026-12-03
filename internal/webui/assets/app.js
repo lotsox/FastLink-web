@@ -171,6 +171,7 @@ function entryHost() {
 }
 function entryURL(port, withRealPass) {
   const i = STATE.inbound || {};
+  if (!i.user && !i.password) return `http://${entryHost()}:${port}`;
   const pw = (withRealPass || SHOW_PASS) ? i.password : "••••••";
   return `http://${i.user}:${pw}@${entryHost()}:${port}`;
 }
@@ -936,17 +937,18 @@ function renderInbound() {
   setVal("#inPortB", pb);
   setVal("#inUser", i.user || "");
   setVal("#inPass", i.password || "");
+  const authPrefix = (i.user || i.password) ? `${i.user}:${i.password}@` : "";
   $("#usageBox").textContent =
 `# A 口 ${pa}：自动选择延迟最低的节点（内核 url-test 持续测速，自动切换）
-curl -x http://${i.user}:${i.password}@${host}:${pa} https://ipinfo.io/json
+curl -x http://${authPrefix}${host}:${pa} https://ipinfo.io/json
 
 # B 口 ${pb}：链式代理（入口 → 出口，在「链式代理」页自定义）
-curl -x http://${i.user}:${i.password}@${host}:${pb} https://ipinfo.io/json
+curl -x http://${authPrefix}${host}:${pb} https://ipinfo.io/json
 
-# 两个口都同时支持 HTTP 与 SOCKS5，账号密码相同
+# 两个口都同时支持 HTTP 与 SOCKS5，账号密码相同（同时留空表示免鉴权）
 # 浏览器/系统代理：地址 ${host}，端口 ${pa}（最快）或 ${pb}（链式），协议 HTTP 或 SOCKS5
-# 用户名: ${i.user}
-# 密码: ${i.password}`;
+# 用户名: ${i.user || "（免鉴权）"}
+# 密码: ${i.password || "（免鉴权）"}`;
 }
 
 $("#saveInbound").addEventListener("click", async () => {

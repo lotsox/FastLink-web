@@ -32,8 +32,8 @@ type exportNode struct {
 	Type     string `yaml:"type"`
 	Server   string `yaml:"server"`
 	Port     int    `yaml:"port"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Username string `yaml:"username,omitempty"`
+	Password string `yaml:"password,omitempty"`
 	UDP      bool   `yaml:"udp,omitempty"`
 }
 
@@ -97,7 +97,7 @@ func (s *Server) exportTarget(port, requestHost string) (exportTarget, bool) {
 	} else if !clashDomain.MatchString(host) {
 		return exportTarget{}, false
 	}
-	if listenPort < 1 || listenPort > 65535 || user == "" || pass == "" {
+	if listenPort < 1 || listenPort > 65535 || (user == "") != (pass == "") {
 		return exportTarget{}, false
 	}
 	if name == "" {
