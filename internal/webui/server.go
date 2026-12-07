@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -50,60 +51,142 @@ type Server struct {
 	failStreak   int
 	lastRecover  time.Time
 	recoverCount int
+	wantRunning  bool
+	subSeq       uint64
 	restartMu    sync.Mutex
 }
 
 func New(cfg *store.Config, eng *engine.Engine) *Server {
-	pc := panel.New(cfg.FetchProxy)
-	pc.Prefix = cfg.APIPrefix
+	cfg.Mu.Lock()
+	proxy := cfg.FetchProxy
+	prefix := cfg.APIPrefix
+	cfg.Mu.Unlock()
+	pc := panel.New(proxy)
+	pc.Prefix = prefix
+	want := eng != nil && eng.Status().Running
 	return &Server{
-		cfg:      cfg,
-		eng:      eng,
-		panel:    pc,
-		sessions: map[string]time.Time{},
+		cfg:         cfg,
+		eng:         eng,
+		panel:       pc,
+		sessions:    map[string]time.Time{},
+		wantRunning: want,
 	}
 }
 
 // newPanel 构造带 API 前缀的面板客户端
 func (s *Server) newPanel(proxy string) *panel.Client {
+	s.cfg.Mu.Lock()
+	prefix := s.cfg.APIPrefix
+	s.cfg.Mu.Unlock()
 	c := panel.New(proxy)
-	c.Prefix = s.cfg.APIPrefix
+	c.Prefix = prefix
 	return c
+}
+
+func (s *Server) getPanel() *panel.Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.panel
+}
+
+func (s *Server) setPanel(p *panel.Client) {
+	s.mu.Lock()
+	s.panel = p
+	s.mu.Unlock()
+}
+
+func (s *Server) bumpSubSeq() uint64 {
+	s.mu.Lock()
+	s.subSeq++
+	seq := s.subSeq
+	s.mu.Unlock()
+	return seq
+}
+
+func (s *Server) currentSubSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.subSeq
+}
+
+func (s *Server) isWantRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wantRunning
+}
+
+func (s *Server) setWantRunning(v bool) {
+	s.mu.Lock()
+	s.wantRunning = v
+	s.mu.Unlock()
+}
+
+func (s *Server) snapshotForBuild() (*store.Config, []store.Node, []string, string) {
+	s.cfg.Mu.Lock()
+	defer s.cfg.Mu.Unlock()
+	snap := store.Config{
+		CorePath:       s.cfg.CorePath,
+		ChainAutoEntry: s.cfg.ChainAutoEntry,
+		ListenAddr:     s.cfg.ListenAddr,
+		ListenPort:     s.cfg.ListenPort,
+		ListenPortB:    s.cfg.ListenPortB,
+		LogLevel:       s.cfg.LogLevel,
+		APIAddr:        s.cfg.APIAddr,
+		APISecret:      s.cfg.APISecret,
+		AuthUser:       s.cfg.AuthUser,
+		AuthPass:       s.cfg.AuthPass,
+	}
+	if len(s.cfg.HostCache) > 0 {
+		snap.HostCache = make(map[string][]string, len(s.cfg.HostCache))
+		for k, v := range s.cfg.HostCache {
+			snap.HostCache[k] = append([]string(nil), v...)
+		}
+	}
+	if len(s.cfg.HostPins) > 0 {
+		snap.HostPins = make(map[string][]string, len(s.cfg.HostPins))
+		for k, v := range s.cfg.HostPins {
+			snap.HostPins[k] = append([]string(nil), v...)
+		}
+	}
+	nodes := append([]store.Node(nil), s.cfg.Nodes...)
+	entries := append([]string(nil), s.cfg.EntryNodes...)
+	exit := s.cfg.ExitNode
+	return &snap, nodes, entries, exit
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
-	mux.HandleFunc("/api/login", s.handleLogin)
-	mux.HandleFunc("/api/logout", s.handleLogout)
+	mux.HandleFunc("/api/login", s.allowMethod(http.MethodPost, s.handleLogin))
+	mux.HandleFunc("/api/logout", s.allowMethod(http.MethodPost, s.handleLogout))
 	mux.HandleFunc("/api/state", s.auth(s.handleState))
-	mux.HandleFunc("/api/panel/login", s.auth(s.handlePanelLogin))
-	mux.HandleFunc("/api/sub/refresh", s.auth(s.handleSubRefresh))
-	mux.HandleFunc("/api/sub/manual", s.auth(s.handleSubManual))
-	mux.HandleFunc("/api/sub/pull", s.auth(s.handleSubPull))
+	mux.HandleFunc("/api/panel/login", s.auth(s.allowMethod(http.MethodPost, s.handlePanelLogin)))
+	mux.HandleFunc("/api/sub/refresh", s.auth(s.allowMethod(http.MethodPost, s.handleSubRefresh)))
+	mux.HandleFunc("/api/sub/manual", s.auth(s.allowMethod(http.MethodPost, s.handleSubManual)))
+	mux.HandleFunc("/api/sub/pull", s.auth(s.allowMethod(http.MethodPost, s.handleSubPull)))
 	mux.HandleFunc("/api/sub/url", s.auth(s.handleSubURL))
 	mux.HandleFunc("/api/sub/export", s.auth(s.handleClashExportLink))
 	mux.HandleFunc("GET /sub/{port}/{token}", s.handleClashExport)
 	mux.HandleFunc("/api/nodes", s.auth(s.handleNodes))
 	mux.HandleFunc("/api/nodes/custom", s.auth(s.handleCustomNode))
 	mux.HandleFunc("/api/nodes/clash", s.auth(s.handleNodesClash))
-	mux.HandleFunc("/api/chain", s.auth(s.handleChain))
-	mux.HandleFunc("/api/inbound", s.auth(s.handleInbound))
-	mux.HandleFunc("/api/engine", s.auth(s.handleEngine))
+	mux.HandleFunc("/api/chain", s.auth(s.allowMethod(http.MethodPost, s.handleChain)))
+	mux.HandleFunc("/api/inbound", s.auth(s.allowMethod(http.MethodPost, s.handleInbound)))
+	mux.HandleFunc("/api/engine", s.auth(s.allowMethod(http.MethodPost, s.handleEngine)))
 	mux.HandleFunc("/api/logs", s.auth(s.handleLogs))
 	mux.HandleFunc("/api/config.yaml", s.auth(s.handleConfigYAML))
-	mux.HandleFunc("/api/node/delay", s.auth(s.handleDelay))
-	mux.HandleFunc("/api/nodes/speedtest", s.auth(s.handleSpeedtest))
-	mux.HandleFunc("/api/speed/auto", s.auth(s.handleSpeedAuto))
-	mux.HandleFunc("/api/node/select", s.auth(s.handleSelect))
+	mux.HandleFunc("/api/node/delay", s.auth(s.allowMethod(http.MethodPost, s.handleDelay)))
+	mux.HandleFunc("/api/nodes/speedtest", s.auth(s.allowMethod(http.MethodPost, s.handleSpeedtest)))
+	mux.HandleFunc("/api/speed/auto", s.auth(s.allowMethod(http.MethodPost, s.handleSpeedAuto)))
+	mux.HandleFunc("/api/node/select", s.auth(s.allowMethod(http.MethodPost, s.handleSelect)))
 	mux.HandleFunc("/api/runtime", s.auth(s.handleRuntime))
 	mux.HandleFunc("/api/panel/diagnose", s.auth(s.handleDiagnose))
 	mux.HandleFunc("/api/panel/discover", s.auth(s.handleDiscover))
 	mux.HandleFunc("/api/selfcheck", s.auth(s.handleSelfcheck))
-	mux.HandleFunc("/api/import/client", s.auth(s.handleImportClient))
-	mux.HandleFunc("/api/sub/auto", s.auth(s.handleSubAuto))
-	mux.HandleFunc("/api/health", s.auth(s.handleHealthNow))
-	mux.HandleFunc("/api/admin/password", s.auth(s.handleAdminPassword))
+	mux.HandleFunc("/api/import/client", s.auth(s.allowMethod(http.MethodPost, s.handleImportClient)))
+	mux.HandleFunc("/api/sub/auto", s.auth(s.allowMethod(http.MethodPost, s.handleSubAuto)))
+	mux.HandleFunc("/api/health", s.auth(s.allowMethod(http.MethodPost, s.handleHealthNow)))
+	mux.HandleFunc("/api/admin/password", s.auth(s.allowMethod(http.MethodPost, s.handleAdminPassword)))
 	return mux
 }
 
@@ -178,15 +261,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
-	if in.Username != "" && in.Username != s.cfg.AdminUser {
+	s.cfg.Mu.Lock()
+	adminUser := s.cfg.AdminUser
+	adminPass := s.cfg.AdminPass
+	adminSalt := s.cfg.AdminSalt
+	s.cfg.Mu.Unlock()
+	if in.Username != "" && in.Username != adminUser {
 		writeJSON(w, 401, map[string]interface{}{"ok": false, "error": "用户名或password错误"})
 		return
 	}
-	if !store.CheckPassword(s.cfg.AdminPass, in.Password, s.cfg.AdminSalt) {
+	if !store.CheckPassword(adminPass, in.Password, adminSalt) {
 		writeJSON(w, 401, map[string]interface{}{"ok": false, "error": "用户名或password错误"})
 		return
 	}
@@ -211,75 +298,109 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 // ---------- 状态 ----------
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	c := s.cfg
-	nodeNames := make([]string, 0, len(c.Nodes))
 	type nodeBrief struct {
 		Name   string `json:"name"`
 		Type   string `json:"type"`
 		Server string `json:"server"`
 		Port   int    `json:"port"`
+		Custom bool   `json:"custom,omitempty"`
 	}
+
+	s.cfg.Mu.Lock()
+	c := s.cfg
 	briefs := make([]nodeBrief, 0, len(c.Nodes))
 	for _, n := range c.Nodes {
-		nodeNames = append(nodeNames, n.Name)
-		briefs = append(briefs, nodeBrief{n.Name, n.Type, n.Server, n.Port})
+		briefs = append(briefs, nodeBrief{n.Name, n.Type, n.Server, n.Port, n.Custom})
 	}
-	sort.Strings(nodeNames)
-	st := s.eng.Status()
+	adminUser := c.AdminUser
+	panelBase := c.PanelBase
+	panelEmail := c.PanelEmail
+	hasToken := c.PanelToken != ""
+	subURL := c.SubURL
+	fetchProxy := c.FetchProxy
+	account := c.Account
+	exitNode := c.ExitNode
+	entryNodes := append([]string(nil), c.EntryNodes...)
+	chainAutoEntry := c.ChainAutoEntry
+	listenAddr := c.ListenAddr
+	publicHost := c.PublicHost
+	listenPort := c.ListenPort
+	listenPortB := portB(c)
+	authUser := c.AuthUser
+	authPass := c.AuthPass
+	apiAddr := c.APIAddr
+	corePath := c.CorePath
+	speedMinutes := c.SpeedMinutes
+	apiPrefix := c.APIPrefix
+	subRefreshHours := c.SubRefreshHours
+	s.cfg.Mu.Unlock()
+
+	s.mu.Lock()
+	lastPull := s.lastPull
+	autoMsg := s.autoMsg
+	failStreak := s.failStreak
+	recoverCount := s.recoverCount
+	lastRecoverUnix := s.lastRecover.Unix()
+	s.mu.Unlock()
+
+	var st engine.Status
+	if s.eng != nil {
+		st = s.eng.Status()
+	}
 	delays, bestNode, speedAt := s.speedState()
 	hA, hB := s.healthState()
 	routes := s.routeInfo(delays, hA, hB)
 	writeJSON(w, 200, map[string]interface{}{
 		"ok":         true,
-		"admin_user": c.AdminUser,
+		"admin_user": adminUser,
 		"panel": map[string]interface{}{
-			"base":        c.PanelBase,
-			"email":       c.PanelEmail,
-			"has_token":   c.PanelToken != "",
-			"sub_url":     c.SubURL,
-			"fetch_proxy": c.FetchProxy,
+			"base":        panelBase,
+			"email":       panelEmail,
+			"has_token":   hasToken,
+			"sub_url":     subURL,
+			"fetch_proxy": fetchProxy,
 		},
-		"account": c.Account,
+		"account": account,
 		"nodes":   briefs,
 		"chain": map[string]interface{}{
-			"exit":       c.ExitNode,
-			"entry":      c.EntryNodes,
-			"auto_entry": c.ChainAutoEntry,
+			"exit":       exitNode,
+			"entry":      entryNodes,
+			"auto_entry": chainAutoEntry,
 		},
 		"inbound": map[string]interface{}{
-			"listen":     c.ListenAddr,
-			"host":       c.PublicHost,
-			"port":       c.ListenPort,
-			"port_b":     portB(c),
-			"user":       c.AuthUser,
-			"password":   c.AuthPass,
-			"endpoint":   fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
-			"endpoint_a": fmt.Sprintf("%s:%d", c.ListenAddr, c.ListenPort),
-			"endpoint_b": fmt.Sprintf("%s:%d", c.ListenAddr, portB(c)),
+			"listen":     listenAddr,
+			"host":       publicHost,
+			"port":       listenPort,
+			"port_b":     listenPortB,
+			"user":       authUser,
+			"password":   authPass,
+			"endpoint":   fmt.Sprintf("%s:%d", listenAddr, listenPort),
+			"endpoint_a": fmt.Sprintf("%s:%d", listenAddr, listenPort),
+			"endpoint_b": fmt.Sprintf("%s:%d", listenAddr, listenPortB),
 			"export":     exportInfo(),
 		},
 		"routes": routes,
 		"engine": map[string]interface{}{
 			"status": st,
-			"api":    c.APIAddr,
-			"core":   c.CorePath,
+			"api":    apiAddr,
+			"core":   corePath,
 		},
-		"last_pull": s.lastPull,
+		"last_pull": lastPull,
 		"health":    hB,
 		"health_a":  hA,
 		"health_b":  hB,
 		"self_heal": map[string]interface{}{
-			"fail_streak": s.failStreak,
-			"count":       s.recoverCount,
-			"last_at":     s.lastRecover.Unix(),
+			"fail_streak": failStreak,
+			"count":       recoverCount,
+			"last_at":     lastRecoverUnix,
 		},
 		"delays":        delays,
 		"best_node":     bestNode,
 		"speed_at":      speedAt,
-		"speed_minutes": s.cfg.SpeedMinutes,
-		"speed_hours":   speedHours(s.cfg.SpeedMinutes),
-		"api_prefix":    c.APIPrefix,
-		"auto_refresh":  map[string]interface{}{"hours": c.SubRefreshHours, "message": s.autoMsg},
+		"speed_minutes": speedMinutes,
+		"speed_hours":   speedHours(speedMinutes),
+		"api_prefix":    apiPrefix,
+		"auto_refresh":  map[string]interface{}{"hours": subRefreshHours, "message": autoMsg},
 	})
 }
 
@@ -293,13 +414,30 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 		FetchProxy string `json:"fetch_proxy"`
 		APIPrefix  string `json:"api_prefix"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
+	s.cfg.Mu.Lock()
+	if strings.TrimSpace(in.Email) == "" {
+		in.Email = s.cfg.PanelEmail
+	}
+	if in.Password == "" {
+		in.Password = s.cfg.PanelSecret
+	}
+	lastPanelLogin := s.cfg.LastPanelLogin
+	fetchProxy := s.cfg.FetchProxy
+	apiPrefix := s.cfg.APIPrefix
+	panelExtra := append([]string(nil), s.cfg.PanelExtra...)
+	s.cfg.Mu.Unlock()
+
+	if strings.TrimSpace(in.Email) == "" || in.Password == "" {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请填写面板账号和密码"})
+		return
+	}
+
 	// 冷却：手动登录 30 分钟内只允许一次（面板对频繁登录/探测很敏感）
-	if s.cfg.LastPanelLogin > 0 {
-		if left := 30*time.Minute - time.Since(time.Unix(s.cfg.LastPanelLogin, 0)); left > 0 {
+	if lastPanelLogin > 0 {
+		if left := 30*time.Minute - time.Since(time.Unix(lastPanelLogin, 0)); left > 0 {
 			writeJSON(w, 429, map[string]interface{}{
 				"ok":    false,
 				"error": fmt.Sprintf("登录冷却中：请 %.0f 分钟后再试（防止面板风控）", left.Minutes()),
@@ -308,22 +446,30 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	s.cfg.Mu.Lock()
 	s.cfg.LastPanelLogin = time.Now().Unix()
-	_ = store.Save()
 	if in.FetchProxy != s.cfg.FetchProxy {
 		s.cfg.FetchProxy = in.FetchProxy
-		_ = store.Save()
+		fetchProxy = in.FetchProxy
 	}
 	if in.APIPrefix != "" && in.APIPrefix != s.cfg.APIPrefix {
 		s.cfg.APIPrefix = in.APIPrefix
-		s.panel.Prefix = in.APIPrefix
-		_ = store.Save()
+		apiPrefix = in.APIPrefix
 	}
+	s.cfg.Mu.Unlock()
+	s.mu.Lock()
+	if s.panel != nil && apiPrefix != "" {
+		s.panel.Prefix = apiPrefix
+	}
+	s.mu.Unlock()
+	_ = store.Save()
+
 	// 未填面板地址时，先按客户端的方式从远程配置源发现域名
 	var found []string
 	if strings.TrimSpace(in.Base) == "" {
 		dctx, dcancel := context.WithTimeout(context.Background(), 12*time.Second)
-		if rc, _ := s.newPanel(s.cfg.FetchProxy).DiscoverDomains(dctx, ""); rc != nil {
+		if rc, _ := s.newPanel(fetchProxy).DiscoverDomains(dctx, ""); rc != nil {
 			for _, d := range rc.Domains {
 				if !strings.HasPrefix(d, "http://") && !strings.HasPrefix(d, "https://") {
 					d = "https://" + strings.TrimRight(d, "/")
@@ -331,8 +477,14 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 				found = append(found, d)
 			}
 			if rc.APIPrefix != "" {
+				s.cfg.Mu.Lock()
 				s.cfg.APIPrefix = rc.APIPrefix
-				s.panel.Prefix = rc.APIPrefix
+				s.cfg.Mu.Unlock()
+				s.mu.Lock()
+				if s.panel != nil {
+					s.panel.Prefix = rc.APIPrefix
+				}
+				s.mu.Unlock()
 			}
 		}
 		dcancel()
@@ -343,7 +495,7 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 		bases = append(bases, in.Base)
 	}
 	bases = append(bases, found...)
-	bases = append(bases, s.cfg.PanelExtra...)
+	bases = append(bases, panelExtra...)
 	bases = append(bases, panel.DefaultDomains...)
 	bases = dedupeStrings(bases)
 
@@ -351,8 +503,8 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 		client *panel.Client
 		via    string
 	}
-	attempts := []attempt{{s.newPanel(s.cfg.FetchProxy), "direct"}}
-	if s.eng.Status().Running {
+	attempts := []attempt{{s.newPanel(fetchProxy), "direct"}}
+	if s.eng != nil && s.eng.Status().Running {
 		attempts = append(attempts, attempt{s.newPanel(s.engineProxyURL()), "via-node"})
 	}
 
@@ -372,26 +524,38 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 				cancel()
 				continue
 			}
-			s.panel = at.client
+			s.setPanel(at.client)
+			var subURL string
+			if u, err := at.client.GetSubscribeURL(ctx, base, lr.Token); err != nil {
+				errs = append(errs, fmt.Sprintf("[%s] %s: 取订阅地址失败: %v", at.via, hostOf(base), err))
+			} else {
+				if panel.IsPlaceholderHost(u) {
+					// 面板下发的订阅地址常带占位主机（api.example.com），换成真实面板域名
+					u = panel.ReplaceHost(u, base)
+				}
+				subURL = u
+			}
+			var info map[string]interface{}
+			if ires, err := at.client.UserInfo(ctx, base, lr.Token); err == nil {
+				info = ires
+			}
+			cancel()
+
+			s.cfg.Mu.Lock()
 			s.cfg.PanelBase = base
 			s.cfg.PanelEmail = in.Email
 			s.cfg.PanelToken = lr.Token
 			s.cfg.PanelSecret = in.Password
-			if subURL, err := at.client.GetSubscribeURL(ctx, base, lr.Token); err != nil {
-				errs = append(errs, fmt.Sprintf("[%s] %s: 取订阅地址失败: %v", at.via, hostOf(base), err))
-			} else {
-				if panel.IsPlaceholderHost(subURL) {
-					// 面板下发的订阅地址常带占位主机（api.example.com），换成真实面板域名
-					subURL = panel.ReplaceHost(subURL, base)
-				}
+			if subURL != "" {
 				s.cfg.SubURL = subURL
 			}
-			if info, err := at.client.UserInfo(ctx, base, lr.Token); err == nil {
+			if info != nil {
 				applyUserInfo(&s.cfg.Account, info)
 			}
+			savedSubURL := s.cfg.SubURL
+			s.cfg.Mu.Unlock()
 			_ = store.Save()
-			cancel()
-			writeJSON(w, 200, map[string]interface{}{"ok": true, "base": base, "sub_url": s.cfg.SubURL, "via": at.via, "errors": errs})
+			writeJSON(w, 200, map[string]interface{}{"ok": true, "base": base, "sub_url": savedSubURL, "via": at.via, "errors": errs})
 			return
 		}
 	}
@@ -403,20 +567,76 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var errSubSeqStale = errors.New("已有更新的订阅变更，本次结果已忽略")
+
+type subSaveError struct{ err error }
+
+func (e subSaveError) Error() string { return "保存配置失败: " + e.err.Error() }
+func (e subSaveError) Unwrap() error { return e.err }
+
+func (s *Server) applyAndRestartSubscription(seq uint64, body []byte, userinfo, source, newSubURL string, keepCustom bool, clearChainOnDrop bool) (int, int, bool, string, error) {
+	nodes, err := parseSubscriptionNodes(body)
+	if err != nil {
+		return 0, 0, false, "", err
+	}
+	s.mu.Lock()
+	s.cfg.Mu.Lock()
+	if seq != 0 && seq != s.subSeq {
+		s.cfg.Mu.Unlock()
+		s.mu.Unlock()
+		return 0, 0, false, "", errSubSeqStale
+	}
+	if newSubURL != "" {
+		s.cfg.SubURL = newSubURL
+	}
+	if !keepCustom && clearChainOnDrop {
+		s.cfg.ExitNode = ""
+		s.cfg.EntryNodes = nil
+		s.cfg.ChainAutoEntry = false
+	}
+	s.applyParsedSubscriptionLocked(nodes, body, userinfo, source, keepCustom)
+	total := len(s.cfg.Nodes)
+	s.cfg.Mu.Unlock()
+	s.mu.Unlock()
+
+	if err := store.Save(); err != nil {
+		return 0, 0, false, "", subSaveError{err: err}
+	}
+
+	applied := false
+	msg := ""
+	if s.eng != nil {
+		if ok, rerr := s.restartIfWantRunning(); rerr != nil {
+			msg = "已保存，但重启内核失败: " + rerr.Error()
+		} else if ok {
+			applied = true
+			msg = "已应用并重启内核"
+		}
+	}
+	return len(nodes), total, applied, msg, nil
+}
+
 func (s *Server) handleSubRefresh(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
+	seq := s.bumpSubSeq()
+	s.cfg.Mu.Lock()
+	panelToken := s.cfg.PanelToken
+	panelBase := s.cfg.PanelBase
+	subURL := s.cfg.SubURL
+	s.cfg.Mu.Unlock()
+
 	// 有 token 时优先重新拉取订阅地址，避免地址过期
-	if s.cfg.PanelToken != "" && s.cfg.PanelBase != "" {
-		if u, err := s.panel.GetSubscribeURL(ctx, s.cfg.PanelBase, s.cfg.PanelToken); err == nil && u != "" {
+	if panelToken != "" && panelBase != "" {
+		if u, err := s.getPanel().GetSubscribeURL(ctx, panelBase, panelToken); err == nil && u != "" {
 			if panel.IsPlaceholderHost(u) {
-				u = panel.ReplaceHost(u, s.cfg.PanelBase)
+				u = panel.ReplaceHost(u, panelBase)
 			}
-			s.cfg.SubURL = u
+			subURL = u
 		}
 	}
-	if s.cfg.SubURL == "" {
+	if subURL == "" {
 		writeJSON(w, 400, map[string]interface{}{
 			"ok":    false,
 			"error": "尚未配置订阅地址",
@@ -424,22 +644,36 @@ func (s *Server) handleSubRefresh(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	sub, via, finalURL, err := s.fetchSubscription(ctx, s.cfg.SubURL)
+	sub, via, finalURL, err := s.fetchSubscription(ctx, subURL)
 	if err != nil {
 		writeJSON(w, 502, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
-	if finalURL != "" && finalURL != s.cfg.SubURL {
-		s.cfg.SubURL = finalURL // 占位主机已被替换成可用面板域名，落盘复用
+	if s.currentSubSeq() != seq {
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": errSubSeqStale.Error()})
+		return
 	}
-	n, err := s.applySubscription(sub.Body, sub.UserInfo, "subscription")
+	if finalURL == "" {
+		finalURL = subURL
+	}
+	n, _, applied, msg, err := s.applyAndRestartSubscription(seq, sub.Body, sub.UserInfo, "subscription", finalURL, true, false)
 	if err != nil {
+		if errors.Is(err, errSubSeqStale) {
+			writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": err.Error()})
+			return
+		}
+		var se subSaveError
+		if errors.As(err, &se) {
+			writeJSON(w, 500, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
 		writeJSON(w, 502, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
-	_ = store.Save()
+	s.mu.Lock()
 	s.lastPull = time.Now().Format("2006-01-02 15:04:05")
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": n, "via": via, "sub_url": s.cfg.SubURL})
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": n, "via": via, "sub_url": finalURL, "applied": applied, "message": msg})
 }
 
 func (s *Server) handleSubManual(w http.ResponseWriter, r *http.Request) {
@@ -447,28 +681,54 @@ func (s *Server) handleSubManual(w http.ResponseWriter, r *http.Request) {
 		URL  string `json:"url"`
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
+	seq := s.bumpSubSeq()
 	if strings.TrimSpace(in.URL) != "" && strings.TrimSpace(in.Text) == "" {
 		sub, via, finalURL, err := s.fetchSubscription(ctx, strings.TrimSpace(in.URL))
 		if err != nil {
 			writeJSON(w, 502, map[string]interface{}{"ok": false, "error": err.Error()})
 			return
 		}
-		s.cfg.SubURL = finalURL
-		n, err := s.applySubscription(sub.Body, sub.UserInfo, "subscription")
-		if err != nil {
-			_ = store.Save()
-			writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": len(s.cfg.Nodes), "source": "url", "via": via, "sub_url": s.cfg.SubURL, "warn": err.Error()})
+		if s.currentSubSeq() != seq {
+			writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": errSubSeqStale.Error()})
 			return
 		}
-		_ = store.Save()
-		writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": n, "source": "url", "via": via, "sub_url": s.cfg.SubURL})
+		n, total, applied, msg, err := s.applyAndRestartSubscription(seq, sub.Body, sub.UserInfo, "subscription", finalURL, true, false)
+		if err != nil {
+			if errors.Is(err, errSubSeqStale) {
+				writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": err.Error()})
+				return
+			}
+			var se subSaveError
+			if errors.As(err, &se) {
+				writeJSON(w, 500, map[string]interface{}{"ok": false, "error": err.Error()})
+				return
+			}
+			s.mu.Lock()
+			s.cfg.Mu.Lock()
+			if seq != s.subSeq {
+				s.cfg.Mu.Unlock()
+				s.mu.Unlock()
+				writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": errSubSeqStale.Error()})
+				return
+			}
+			s.cfg.SubURL = finalURL
+			total = len(s.cfg.Nodes)
+			s.cfg.Mu.Unlock()
+			s.mu.Unlock()
+			if serr := store.Save(); serr != nil {
+				writeJSON(w, 500, map[string]interface{}{"ok": false, "error": "保存配置失败: " + serr.Error()})
+				return
+			}
+			writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": total, "source": "url", "via": via, "sub_url": finalURL, "applied": false, "warn": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": n, "total": total, "source": "url", "via": via, "sub_url": finalURL, "applied": applied, "message": msg})
 		return
 	}
 
@@ -487,21 +747,29 @@ func (s *Server) handleSubManual(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "未能解析出任何节点", "errors": errs})
 		return
 	}
+	s.cfg.Mu.Lock()
 	s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
 	s.cfg.SubRaw = text
 	s.cfg.Account.Source = src
 	s.cfg.Account.LastRefresh = time.Now().Unix()
 	fixChain(s.cfg)
-	_ = store.Save()
+	total := len(s.cfg.Nodes)
+	s.cfg.Mu.Unlock()
+	if err := store.Save(); err != nil {
+		writeJSON(w, 500, map[string]interface{}{"ok": false, "error": "保存配置失败: " + err.Error()})
+		return
+	}
 	msg := ""
-	if s.eng.Status().Running {
-		if err := s.restart(); err != nil {
+	applied := false
+	if s.eng != nil {
+		if ok, err := s.restartIfWantRunning(); err != nil {
 			msg = "已保存，但重启内核失败: " + err.Error()
-		} else {
+		} else if ok {
+			applied = true
 			msg = "已保存并重启内核"
 		}
 	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": len(s.cfg.Nodes), "errors": errs, "source": src, "message": msg})
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": total, "errors": errs, "source": src, "applied": applied, "message": msg})
 }
 
 // subPullCandidates 为「直接填 Clash 订阅地址」准备的候选：
@@ -531,8 +799,7 @@ func (s *Server) handleSubPull(w http.ResponseWriter, r *http.Request) {
 		URL  string `json:"url"`
 		Keep bool   `json:"keep_custom"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	u := strings.TrimSpace(in.URL)
@@ -548,6 +815,7 @@ func (s *Server) handleSubPull(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 
+	seq := s.bumpSubSeq()
 	var errs []string
 	for _, cand := range subPullCandidates(u) {
 		sub, via, finalURL, err := s.fetchSubscription(ctx, cand)
@@ -555,33 +823,33 @@ func (s *Server) handleSubPull(w http.ResponseWriter, r *http.Request) {
 			errs = append(errs, fmt.Sprintf("%s：%v", shortURLLabel(cand), err))
 			continue
 		}
-		n, aerr := s.applySubscription(sub.Body, sub.UserInfo, "subscription")
+		if s.currentSubSeq() != seq {
+			writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": errSubSeqStale.Error()})
+			return
+		}
+		n, total, applied, msg, aerr := s.applyAndRestartSubscription(seq, sub.Body, sub.UserInfo, "subscription", finalURL, in.Keep, true)
 		if aerr != nil {
+			if errors.Is(aerr, errSubSeqStale) {
+				writeJSON(w, 200, map[string]interface{}{"ok": true, "applied": false, "message": aerr.Error()})
+				return
+			}
+			var se subSaveError
+			if errors.As(aerr, &se) {
+				writeJSON(w, 500, map[string]interface{}{"ok": false, "error": aerr.Error()})
+				return
+			}
 			errs = append(errs, fmt.Sprintf("%s：%v", shortURLLabel(cand), aerr))
 			continue
 		}
-		if finalURL != "" {
-			s.cfg.SubURL = finalURL
+		if msg == "" {
+			msg = "已应用"
 		}
-		if !in.Keep {
-			// 用户明确要求不保留：直接清掉链式引用，避免指向已不存在的节点
-			s.cfg.ExitNode = ""
-			s.cfg.EntryNodes = nil
-			s.cfg.ChainAutoEntry = false
-		}
-		fixChain(s.cfg)
-		_ = store.Save()
-		msg := "已应用"
-		if s.eng.Status().Running {
-			if rerr := s.restart(); rerr != nil {
-				msg = "已保存，但重启内核失败: " + rerr.Error()
-			} else {
-				msg = "已应用并重启内核"
-			}
-		}
+		s.cfg.Mu.Lock()
+		savedURL := s.cfg.SubURL
+		s.cfg.Mu.Unlock()
 		writeJSON(w, 200, map[string]interface{}{
-			"ok": true, "nodes": n, "total": len(s.cfg.Nodes), "via": via,
-			"message": msg, "sub_url": s.cfg.SubURL,
+			"ok": true, "nodes": n, "total": total, "via": via,
+			"applied": applied, "message": msg, "sub_url": savedURL,
 		})
 		return
 	}
@@ -598,28 +866,40 @@ func shortURLLabel(raw string) string {
 		return "订阅地址"
 	}
 	label := pu.Host + pu.Path
-	if len(label) > 48 {
-		label = label[:48] + "…"
+	r := []rune(label)
+	if len(r) > 48 {
+		return string(r[:48]) + "…"
 	}
 	return label
 }
 
 // handleSubURL 返回当前保存的订阅地址（用于新浏览器恢复）
 func (s *Server) handleSubURL(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "sub_url": s.cfg.SubURL})
+	s.cfg.Mu.Lock()
+	subURL := s.cfg.SubURL
+	s.cfg.Mu.Unlock()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "sub_url": subURL})
 }
 
-func (s *Server) applySubscription(body []byte, userinfo, source string) (int, error) {
+func parseSubscriptionNodes(body []byte) ([]store.Node, error) {
 	nodes, _, err := subparse.ParseClash(body)
 	if err != nil {
 		// 可能是分享链接列表
 		ns, errs := subparse.ParseShareLinks(string(body))
 		if len(ns) == 0 {
-			return 0, fmt.Errorf("订阅解析失败: %v; %v", err, errs)
+			return nil, fmt.Errorf("订阅解析失败: %v; %v", err, errs)
 		}
 		nodes = ns
 	}
-	s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
+	return nodes, nil
+}
+
+func (s *Server) applyParsedSubscriptionLocked(nodes []store.Node, body []byte, userinfo, source string, keepCustom bool) {
+	if keepCustom {
+		s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
+	} else {
+		s.cfg.Nodes = append([]store.Node(nil), nodes...)
+	}
 	s.cfg.SubRaw = string(body)
 	s.cfg.Account.Source = source
 	s.cfg.Account.LastRefresh = time.Now().Unix()
@@ -635,35 +915,59 @@ func (s *Server) applySubscription(body []byte, userinfo, source string) (int, e
 		}
 	}
 	fixChain(s.cfg)
+}
+
+func (s *Server) applySubscription(body []byte, userinfo, source string, keepCustom bool) (int, error) {
+	nodes, err := parseSubscriptionNodes(body)
+	if err != nil {
+		return 0, err
+	}
+	s.cfg.Mu.Lock()
+	s.applyParsedSubscriptionLocked(nodes, body, userinfo, source, keepCustom)
+	s.cfg.Mu.Unlock()
 	return len(nodes), nil
 }
 
 // mergeCustomNodes 在导入订阅时保留用户自建节点。
 // 订阅里通常只有机场节点，而链式的出口往往是自建落地（如 clean）；
 // 直接整体替换会把它删掉，导致链式静默失效。判定标准：旧节点里
-// 名字不在新列表、且被链式引用（出口或入口）的，视为自建节点保留。
+// 标记为 Custom 或被链式引用（出口或入口）的，予以保留；且不允许同名订阅节点覆盖 Custom 节点。
 func mergeCustomNodes(c *store.Config, fresh []store.Node) []store.Node {
 	if c == nil || len(c.Nodes) == 0 {
 		return fresh
 	}
-	inFresh := map[string]bool{}
-	for _, n := range fresh {
-		inFresh[n.Name] = true
-	}
+	customNames := map[string]bool{}
 	referenced := map[string]bool{}
+	for _, n := range c.Nodes {
+		if n.Custom {
+			customNames[n.Name] = true
+		}
+	}
 	for _, e := range c.EntryNodes {
 		referenced[e] = true
 	}
 	if c.ExitNode != "" {
 		referenced[c.ExitNode] = true
 	}
+
+	inFresh := map[string]bool{}
 	out := make([]store.Node, 0, len(fresh)+4)
-	out = append(out, fresh...)
+	for _, n := range fresh {
+		if customNames[n.Name] {
+			continue
+		}
+		inFresh[n.Name] = true
+		out = append(out, n)
+	}
 	for _, n := range c.Nodes {
+		if n.Custom {
+			out = append(out, n)
+			continue
+		}
 		if inFresh[n.Name] {
 			continue
 		}
-		if n.Custom || referenced[n.Name] {
+		if referenced[n.Name] {
 			out = append(out, n)
 		}
 	}
@@ -685,12 +989,18 @@ func fixChain(c *store.Config) {
 	if c.ExitNode != "" && !exists[c.ExitNode] {
 		c.ExitNode = ""
 	}
+	if c.ExitNode == "" {
+		c.ChainAutoEntry = false
+	}
 }
 
 // ---------- 节点 ----------
 
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": s.cfg.Nodes})
+	s.cfg.Mu.Lock()
+	nodes := append([]store.Node(nil), s.cfg.Nodes...)
+	s.cfg.Mu.Unlock()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "nodes": nodes})
 }
 
 func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
@@ -699,60 +1009,68 @@ func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 		Entries   []string `json:"entries"`
 		AutoEntry bool     `json:"auto_entry"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
-		return
-	}
-	// 校验
-	exists := map[string]bool{}
-	for _, n := range s.cfg.Nodes {
-		exists[n.Name] = true
-	}
-	if in.Exit != "" && !exists[in.Exit] {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "出口节点不存在"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	if in.AutoEntry {
 		in.Entries = nil // 自动入口时忽略固定入口
 	}
-	for _, e := range in.Entries {
-		if !exists[e] {
-			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "入口节点不存在: " + e})
-			return
-		}
-	}
 	if len(in.Entries) == 0 && in.Exit == "" {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请至少选择一个节点"})
 		return
 	}
+	if len(in.Entries) > 0 && in.Exit == "" {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "使用入口节点时必须同时选择出口节点"})
+		return
+	}
+
+	s.cfg.Mu.Lock()
+	exists := map[string]bool{}
+	var exitType string
+	for _, n := range s.cfg.Nodes {
+		exists[n.Name] = true
+		if n.Name == in.Exit {
+			exitType = n.Type
+		}
+	}
+	if in.Exit != "" && !exists[in.Exit] {
+		s.cfg.Mu.Unlock()
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "出口节点不存在"})
+		return
+	}
+	for _, e := range in.Entries {
+		if !exists[e] {
+			s.cfg.Mu.Unlock()
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "入口节点不存在: " + e})
+			return
+		}
+	}
 	s.cfg.ExitNode = in.Exit
-	s.cfg.EntryNodes = in.Entries
+	s.cfg.EntryNodes = append([]string(nil), in.Entries...)
 	s.cfg.ChainAutoEntry = in.AutoEntry && in.Exit != ""
+	autoEntry := s.cfg.ChainAutoEntry
+	s.cfg.Mu.Unlock()
+
 	_ = store.Save()
-	res, err := engine.BuildConfig(s.cfg, s.cfg.Nodes, s.cfg.EntryNodes, s.cfg.ExitNode)
+	snap, nodes, entries, exit := s.snapshotForBuild()
+	res, err := engine.BuildConfig(snap, nodes, entries, exit)
 	if err != nil {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
 	msg := "已保存"
-	if s.eng.Status().Running {
-		if err := s.restart(); err != nil {
+	if s.eng != nil {
+		if ok, err := s.restartIfWantRunning(); err != nil {
 			msg = "已保存，但重启内核失败: " + err.Error()
-		} else {
+		} else if ok {
 			msg = "已保存并重启内核"
 		}
 	}
 	// 自建节点（http/socks5）通常只放行机场中转 IP，单独当出口一般不通
-	if !s.cfg.ChainAutoEntry && len(in.Entries) == 0 && in.Exit != "" {
-		for _, n := range s.cfg.Nodes {
-			if n.Name != in.Exit {
-				continue
-			}
-			switch strings.ToLower(n.Type) {
-			case "http", "socks5", "socks":
-				msg += "；注意：出口 " + n.Name + " 是自建节点，单独直连通常不通，需在左栏选一个机场线路作入口"
-			}
-			break
+	if !autoEntry && len(in.Entries) == 0 && in.Exit != "" {
+		switch strings.ToLower(exitType) {
+		case "http", "socks5", "socks":
+			msg += "；注意：出口 " + in.Exit + " 是自建节点，单独直连通常不通，需在左栏选一个机场线路作入口"
 		}
 	}
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "message": msg, "chain": res.ChainName})
@@ -767,8 +1085,7 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 		User   string `json:"user"`
 		Pass   string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	if in.Port < 1 || in.Port > 65535 {
@@ -776,7 +1093,9 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.PortB == 0 {
+		s.cfg.Mu.Lock()
 		in.PortB = s.cfg.ListenPortB
+		s.cfg.Mu.Unlock()
 	}
 	if in.PortB < 1 || in.PortB > 65535 {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "B 口端口无效"})
@@ -803,10 +1122,10 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 	s.cfg.Mu.Unlock()
 	_ = store.Save()
 	msg := "已保存"
-	if needRestart && s.eng.Status().Running {
-		if err := s.restart(); err != nil {
+	if needRestart && s.eng != nil {
+		if ok, err := s.restartIfWantRunning(); err != nil {
 			msg = "已保存，但重启内核失败: " + err.Error()
-		} else {
+		} else if ok {
 			msg = "已保存并重启内核"
 		}
 	}
@@ -815,47 +1134,104 @@ func (s *Server) handleInbound(w http.ResponseWriter, r *http.Request) {
 
 // ---------- 内核 ----------
 
-func (s *Server) buildAndStart() error {
-	res, err := engine.BuildConfig(s.cfg, s.cfg.Nodes, s.cfg.EntryNodes, s.cfg.ExitNode)
+func (s *Server) AutoStart() {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	s.setWantRunning(true)
+	if err := s.buildAndStartLocked(); err != nil {
+		log.Printf("自动启动失败: %v", err)
+		return
+	}
+	log.Printf("内核已自动启动")
+}
+
+func (s *Server) buildAndStartLocked() error {
+	snap, nodes, entries, exit := s.snapshotForBuild()
+	res, err := engine.BuildConfig(snap, nodes, entries, exit)
 	if err != nil {
 		return err
 	}
-	if s.cfg.LearnHostIPs(res.HostIPs) {
-		_ = store.Save()
+	return s.startWithBuiltConfigLocked(snap, res)
+}
+
+func (s *Server) startWithBuiltConfigLocked(snap *store.Config, res *engine.BuildResult) error {
+	if snap.CorePath != "" {
+		s.eng.SetCorePath(snap.CorePath)
 	}
-	if err := s.eng.Start(s.cfg.CorePath, store.DataDir(), res.YAML, s.cfg.ListenPort); err != nil {
+	for _, w := range res.Warnings {
+		log.Printf("配置提示: %s", w)
+	}
+	if len(res.HostIPs) > 0 {
+		s.cfg.Mu.Lock()
+		changed := s.cfg.LearnHostIPs(res.HostIPs)
+		s.cfg.Mu.Unlock()
+		if changed {
+			_ = store.Save()
+		}
+	}
+	listenAddr := snap.ListenAddr
+	portA := snap.ListenPort
+	portBVal := portB(snap)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return s.eng.StartWithPorts(ctx, res.YAML, listenAddr, portA, portBVal)
+}
+
+func (s *Server) restartLocked() error {
+	snap, nodes, entries, exit := s.snapshotForBuild()
+	res, err := engine.BuildConfig(snap, nodes, entries, exit)
+	if err != nil {
 		return err
 	}
-	// 再确认 B 口（链式）也真的监听上了
-	pb := portB(s.cfg)
-	if c, derr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", pb), 2*time.Second); derr != nil {
-		return fmt.Errorf("B 口 %d 未监听（可能被占用）: %v", pb, derr)
-	} else {
-		_ = c.Close()
-	}
-	return nil
+	_ = s.eng.Stop()
+	time.Sleep(300 * time.Millisecond)
+	return s.startWithBuiltConfigLocked(snap, res)
 }
 
 func (s *Server) restart() error {
-	_ = s.eng.Stop()
-	time.Sleep(300 * time.Millisecond)
-	return s.buildAndStart()
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	return s.restartLocked()
+}
+
+func (s *Server) restartIfWantRunning() (bool, error) {
+	if s.eng == nil {
+		return false, nil
+	}
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+	s.mu.Lock()
+	shouldRestart := s.wantRunning || s.eng.Status().Running
+	s.mu.Unlock()
+	if !shouldRestart {
+		return false, nil
+	}
+	if err := s.restartLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 	action := r.URL.Query().Get("action")
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+
 	var err error
 	switch action {
 	case "start":
+		s.setWantRunning(true)
 		if s.eng.Status().Running {
 			writeJSON(w, 200, map[string]interface{}{"ok": true, "message": "内核已在运行"})
 			return
 		}
-		err = s.buildAndStart()
+		err = s.buildAndStartLocked()
 	case "stop":
+		s.setWantRunning(false)
 		err = s.eng.Stop()
 	case "restart":
-		err = s.restart()
+		s.setWantRunning(true)
+		err = s.restartLocked()
 	default:
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "未知动作"})
 		return
@@ -876,7 +1252,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigYAML(w http.ResponseWriter, r *http.Request) {
-	res, err := engine.BuildConfig(s.cfg, s.cfg.Nodes, s.cfg.EntryNodes, s.cfg.ExitNode)
+	snap, nodes, entries, exit := s.snapshotForBuild()
+	res, err := engine.BuildConfig(snap, nodes, entries, exit)
 	if err != nil {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
@@ -890,14 +1267,16 @@ func (s *Server) handleDelay(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name string `json:"name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	if !decodeJSONBody(w, r, &in) {
+		return
+	}
 	if !s.eng.Status().Running {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "内核未运行"})
 		return
 	}
 	ctx, cancel := contextWithTimeout(12 * time.Second)
 	defer cancel()
-	d, err := s.eng.Delay(ctx, in.Name, "http://cp.cloudflare.com/generate_204")
+	d, err := s.eng.Delay(ctx, in.Name, engine.SpeedTestURL)
 	if err != nil {
 		writeJSON(w, 200, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
@@ -914,10 +1293,12 @@ type speedEntry struct {
 
 // runSpeedtest 并发测所有节点，返回按延迟升序的结果，并记录最快节点
 func (s *Server) runSpeedtest() []speedEntry {
+	s.cfg.Mu.Lock()
 	names := make([]string, 0, len(s.cfg.Nodes))
 	for _, n := range s.cfg.Nodes {
 		names = append(names, n.Name)
 	}
+	s.cfg.Mu.Unlock()
 	out := make([]speedEntry, 0, len(names))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -984,7 +1365,9 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 		Name  string `json:"name"`
 		Group string `json:"group"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	if !decodeJSONBody(w, r, &in) {
+		return
+	}
 	if in.Group == "" {
 		in.Group = "PROXY"
 	}
@@ -1038,12 +1421,16 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	s.cfg.Mu.Lock()
+	fetchProxy := s.cfg.FetchProxy
+	s.cfg.Mu.Unlock()
+
 	type attempt struct {
 		client *panel.Client
 		via    string
 	}
-	attempts := []attempt{{s.newPanel(s.cfg.FetchProxy), "direct"}}
-	if s.eng.Status().Running {
+	attempts := []attempt{{s.newPanel(fetchProxy), "direct"}}
+	if s.eng != nil && s.eng.Status().Running {
 		attempts = append(attempts, attempt{s.newPanel(s.engineProxyURL()), "via-node"})
 	}
 	type srcErr struct {
@@ -1080,16 +1467,21 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 
 // handleDiagnose 逐个探测面板域名是否可达，便于在 VPS 上排障
 func (s *Server) handleDiagnose(w http.ResponseWriter, r *http.Request) {
-	bases := dedupeStrings(append(append([]string{}, s.cfg.PanelExtra...), panel.DefaultDomains...))
+	s.cfg.Mu.Lock()
+	extra := append([]string(nil), s.cfg.PanelExtra...)
+	fetchProxy := s.cfg.FetchProxy
+	s.cfg.Mu.Unlock()
+	bases := dedupeStrings(append(extra, panel.DefaultDomains...))
 	type result struct {
 		Base string `json:"base"`
 		OK   bool   `json:"ok"`
 		Info string `json:"info"`
 	}
 	out := []result{}
+	pc := s.getPanel()
 	for _, b := range bases {
 		ctx, cancel := contextWithTimeout(12 * time.Second)
-		err := s.panel.Probe(ctx, b)
+		err := pc.Probe(ctx, b)
 		cancel()
 		if err != nil {
 			out = append(out, result{b, false, err.Error()})
@@ -1097,7 +1489,7 @@ func (s *Server) handleDiagnose(w http.ResponseWriter, r *http.Request) {
 			out = append(out, result{b, true, "ok"})
 		}
 	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "results": out, "fetch_proxy": s.cfg.FetchProxy})
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "results": out, "fetch_proxy": fetchProxy})
 }
 
 // speedHours 把内部分钟值换成小时给前端展示（<=0 表示关闭）
@@ -1122,32 +1514,42 @@ func portB(c *store.Config) int {
 // engineProxyURL 返回"经本机内核回环"的代理地址（用于面板被墙时的自愈拉取）。
 // 走 B 口（链式），因为链式才是真正能出网的那条。
 func (s *Server) engineProxyURL() string {
+	s.cfg.Mu.Lock()
 	host := s.cfg.ListenAddr
+	pb := portB(s.cfg)
+	user := s.cfg.AuthUser
+	pass := s.cfg.AuthPass
+	s.cfg.Mu.Unlock()
+
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
 	u := url.URL{
 		Scheme: "socks5",
-		Host:   fmt.Sprintf("%s:%d", host, portB(s.cfg)),
+		Host:   fmt.Sprintf("%s:%d", host, pb),
 	}
-	if s.cfg.AuthUser != "" {
-		u.User = url.UserPassword(s.cfg.AuthUser, s.cfg.AuthPass)
+	if user != "" {
+		u.User = url.UserPassword(user, pass)
 	}
 	return u.String()
 }
 
 // fetchWithSelfHeal 先直连拉取；失败且内核在跑时，改走"经已选节点"回环拉取
 func (s *Server) fetchWithSelfHeal(ctx context.Context, subURL string) (*panel.Subscription, string, error) {
-	sub, err := s.panel.FetchSubscription(ctx, subURL, s.cfg.SubUA)
+	s.cfg.Mu.Lock()
+	subUA := s.cfg.SubUA
+	s.cfg.Mu.Unlock()
+
+	sub, err := s.getPanel().FetchSubscription(ctx, subURL, subUA)
 	if err == nil {
 		return sub, "direct", nil
 	}
 	firstErr := err
-	if !s.eng.Status().Running {
+	if s.eng == nil || !s.eng.Status().Running {
 		return nil, "direct", firstErr
 	}
 	alt := s.newPanel(s.engineProxyURL())
-	sub2, err2 := alt.FetchSubscription(ctx, subURL, s.cfg.SubUA)
+	sub2, err2 := alt.FetchSubscription(ctx, subURL, subUA)
 	if err2 == nil {
 		return sub2, "via-node", nil
 	}
@@ -1164,11 +1566,15 @@ func (s *Server) subURLCandidates(subURL string) []string {
 	}
 	out := []string{subURL}
 	if panel.IsPlaceholderHost(subURL) {
+		s.cfg.Mu.Lock()
+		panelBase := s.cfg.PanelBase
+		panelExtra := append([]string(nil), s.cfg.PanelExtra...)
+		s.cfg.Mu.Unlock()
 		bases := []string{}
-		if s.cfg.PanelBase != "" {
-			bases = append(bases, s.cfg.PanelBase)
+		if panelBase != "" {
+			bases = append(bases, panelBase)
 		}
-		bases = append(bases, s.cfg.PanelExtra...)
+		bases = append(bases, panelExtra...)
 		bases = append(bases, panel.DefaultDomains...)
 		for _, b := range dedupeStrings(bases) {
 			if c := panel.ReplaceHost(subURL, b); c != subURL {
@@ -1302,10 +1708,10 @@ func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
 // handleImportClient 接收 `flapp-web -import-client` 的 JSON，合并节点与订阅地址
 func (s *Server) handleImportClient(w http.ResponseWriter, r *http.Request) {
 	var in clientimport.Decoded
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "JSON 解析失败: " + err.Error()})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
+	s.cfg.Mu.Lock()
 	added, skipped := 0, 0
 	for _, raw := range in.Nodes {
 		name, _ := raw["name"].(string)
@@ -1387,11 +1793,24 @@ func (s *Server) handleImportClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fixChain(s.cfg)
-	_ = store.Save()
+	entries := append([]string(nil), s.cfg.EntryNodes...)
+	exit := s.cfg.ExitNode
+	s.cfg.Mu.Unlock()
+	if err := store.Save(); err != nil {
+		writeJSON(w, 500, map[string]interface{}{"ok": false, "error": "保存配置失败: " + err.Error()})
+		return
+	}
+	applied := false
+	if s.eng != nil {
+		if ok, err := s.restartIfWantRunning(); err == nil && ok {
+			applied = true
+		}
+	}
 	writeJSON(w, 200, map[string]interface{}{
 		"ok": true, "added": added, "skipped": skipped,
 		"subscribe_set": subSet, "warnings": in.Warnings,
-		"chain": map[string]interface{}{"entry": s.cfg.EntryNodes, "exit": s.cfg.ExitNode},
+		"applied": applied,
+		"chain": map[string]interface{}{"entry": entries, "exit": exit},
 	})
 }
 
@@ -1400,19 +1819,20 @@ func (s *Server) handleSpeedAuto(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Hours int `json:"hours"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	if in.Hours < 0 || in.Hours > 168 {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "间隔范围 0-168 小时"})
 		return
 	}
+	s.cfg.Mu.Lock()
 	if in.Hours == 0 {
 		s.cfg.SpeedMinutes = -1 // 负数表示关闭（0 在默认值里代表"未设置"）
 	} else {
 		s.cfg.SpeedMinutes = in.Hours * 60
 	}
+	s.cfg.Mu.Unlock()
 	if err := store.Save(); err != nil {
 		writeJSON(w, 500, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
@@ -1426,7 +1846,7 @@ func (s *Server) routeInfo(delays map[string]int, hA, hB HealthResult) map[strin
 		"a": map[string]interface{}{"group": "BEST", "now": "", "delay": 0},
 		"b": map[string]interface{}{"group": "PROXY", "now": "", "delay": 0},
 	}
-	if !s.eng.Status().Running {
+	if s.eng == nil || !s.eng.Status().Running {
 		return out
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1458,7 +1878,10 @@ func (s *Server) routeInfo(delays map[string]int, hA, hB HealthResult) map[strin
 			}
 		}
 	}
-	if s.cfg.ChainAutoEntry {
+	s.cfg.Mu.Lock()
+	chainAutoEntry := s.cfg.ChainAutoEntry
+	s.cfg.Mu.Unlock()
+	if chainAutoEntry {
 		if b, ok := out["b"].(map[string]interface{}); ok {
 			if g, ok2 := proxies["BEST"].(map[string]interface{}); ok2 {
 				now, _ := g["now"].(string)
@@ -1515,12 +1938,16 @@ func (s *Server) StartBackground(ctx context.Context) {
 			case <-tk.C:
 			}
 			s.maybeAutoRefresh()
-			if s.cfg.SpeedMinutes > 0 && s.eng.Status().Running &&
-				time.Since(lastSpeed) >= time.Duration(s.cfg.SpeedMinutes)*time.Minute {
+			s.cfg.Mu.Lock()
+			speedMin := s.cfg.SpeedMinutes
+			healthMin := s.cfg.HealthMinutes
+			s.cfg.Mu.Unlock()
+			if speedMin > 0 && s.eng != nil && s.eng.Status().Running &&
+				time.Since(lastSpeed) >= time.Duration(speedMin)*time.Minute {
 				lastSpeed = time.Now()
 				go s.runSpeedtest()
 			}
-			if s.cfg.HealthMinutes > 0 && time.Since(lastHealth) >= time.Duration(s.cfg.HealthMinutes)*time.Minute {
+			if healthMin > 0 && time.Since(lastHealth) >= time.Duration(healthMin)*time.Minute {
 				lastHealth = time.Now()
 				s.checkHealth()
 				s.maybeAutoRecover()
@@ -1529,49 +1956,95 @@ func (s *Server) StartBackground(ctx context.Context) {
 	}()
 }
 
-// maybeAutoRecover 在两口连续失败时自动重建配置（重新探测节点域名可用 IP）。
+// maybeAutoRecover 在期望运行但内核掉线或两口连续失败时自动重建配置（重新探测节点域名可用 IP）。
 // 机场会周期性轮换节点域名与边缘 IP，固定下来的 hosts 一旦失效就会全盘不通；
 // 这里让服务自己恢复，不必等人发现。
 func (s *Server) maybeAutoRecover() {
-	if !s.eng.Status().Running {
+	if s.eng == nil {
 		return
 	}
-	hA, hB := s.healthState()
-	if hA.OK || hB.OK {
-		s.failStreak = 0
+	s.maybeAutoRecoverWithRunning(s.eng.Status().Running)
+}
+
+func (s *Server) maybeAutoRecoverWithRunning(running bool) {
+	if s.eng == nil {
 		return
 	}
-	s.failStreak++
-	if s.failStreak < 2 { // 连续两轮（默认 10 分钟一轮）都失败才动手，避免抖动误判
+	s.mu.Lock()
+	want := s.wantRunning
+	s.mu.Unlock()
+	if !want {
 		return
 	}
-	if time.Since(s.lastRecover) < 20*time.Minute {
-		return // 冷却，避免反复重启内核
+	if running {
+		hA, hB := s.healthState()
+		if hA.OK && hB.OK {
+			s.mu.Lock()
+			s.failStreak = 0
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Lock()
+		s.failStreak++
+		streak := s.failStreak
+		lastRec := s.lastRecover
+		s.mu.Unlock()
+		if streak < 2 { // 连续两轮（默认 10 分钟一轮）都失败才动手，避免抖动误判
+			return
+		}
+		if time.Since(lastRec) < 20*time.Minute {
+			return // 冷却，避免反复重启内核
+		}
+	} else {
+		s.mu.Lock()
+		lastRec := s.lastRecover
+		s.mu.Unlock()
+		if time.Since(lastRec) < 20*time.Minute {
+			return
+		}
 	}
+
 	s.restartMu.Lock()
 	defer s.restartMu.Unlock()
+	s.mu.Lock()
+	if !s.wantRunning || time.Since(s.lastRecover) < 20*time.Minute {
+		s.mu.Unlock()
+		return
+	}
 	s.lastRecover = time.Now()
 	s.recoverCount++
-	log.Printf("自愈: A/B 两口连续 %d 轮失败，重新探测节点域名并重建内核配置（第 %d 次）", s.failStreak, s.recoverCount)
-	if err := s.restart(); err != nil {
+	streak := s.failStreak
+	count := s.recoverCount
+	s.mu.Unlock()
+
+	if !running {
+		log.Printf("自愈: 内核未运行但期望保持运行，尝试重启内核（第 %d 次）", count)
+	} else {
+		log.Printf("自愈: A/B 两口连续 %d 轮失败，重新探测节点域名并重建内核配置（第 %d 次）", streak, count)
+	}
+	if err := s.restartLocked(); err != nil {
 		log.Printf("自愈失败: %v", err)
 		return
 	}
+	s.mu.Lock()
 	s.failStreak = 0
+	s.mu.Unlock()
 	log.Printf("自愈完成，内核已按最新可达 IP 重启")
 }
 
 // checkHealth 同时测 A 口（最低延迟节点）与 B 口（链式）的当前延迟
 func (s *Server) checkHealth() {
 	now := time.Now().Unix()
-	if !s.eng.Status().Running {
+	if s.eng == nil || !s.eng.Status().Running {
 		s.mu.Lock()
 		s.healthA = HealthResult{Err: "内核未运行", CheckedAt: now}
 		s.healthB = HealthResult{Err: "内核未运行", CheckedAt: now}
 		s.mu.Unlock()
 		return
 	}
+	s.cfg.Mu.Lock()
 	targetA, targetB := "", s.cfg.ExitNode
+	s.cfg.Mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if raw, err := s.eng.Proxies(ctx); err == nil {
 		if m, ok := raw["proxies"].(map[string]interface{}); ok {
@@ -1650,10 +2123,16 @@ type HealthResult struct {
 // maybeRelogin 刷新失败且已保存账号密码时，重登面板换新 token。
 // 冷却 6 小时：面板风控对频繁重登敏感，宁可晚一点恢复。
 func (s *Server) maybeRelogin() bool {
-	if !s.cfg.PanelAutoRelogin {
+	s.cfg.Mu.Lock()
+	autoRelogin := s.cfg.PanelAutoRelogin
+	email := s.cfg.PanelEmail
+	secret := s.cfg.PanelSecret
+	base := s.cfg.PanelBase
+	s.cfg.Mu.Unlock()
+	if !autoRelogin {
 		return false // 默认关闭：后台重登是触发面板风控的主要动作，只在用户手动点登录时打一次
 	}
-	if s.cfg.PanelEmail == "" || s.cfg.PanelSecret == "" || s.cfg.PanelBase == "" {
+	if email == "" || secret == "" || base == "" {
 		return false
 	}
 	s.mu.Lock()
@@ -1664,46 +2143,63 @@ func (s *Server) maybeRelogin() bool {
 	s.lastLoginTry = time.Now()
 	s.mu.Unlock()
 
+	pc := s.getPanel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	lr, err := s.panel.Login(ctx, s.cfg.PanelBase, s.cfg.PanelEmail, s.cfg.PanelSecret)
+	lr, err := pc.Login(ctx, base, email, secret)
 	if err != nil {
 		s.mu.Lock()
 		s.autoMsg = "面板重登失败: " + err.Error()
 		s.mu.Unlock()
 		return false
 	}
-	s.cfg.PanelToken = lr.Token
-	if u, err := s.panel.GetSubscribeURL(ctx, s.cfg.PanelBase, lr.Token); err == nil && u != "" {
+	var newSubURL string
+	if u, err := pc.GetSubscribeURL(ctx, base, lr.Token); err == nil && u != "" {
 		if panel.IsPlaceholderHost(u) {
-			u = panel.ReplaceHost(u, s.cfg.PanelBase)
+			u = panel.ReplaceHost(u, base)
 		}
-		s.cfg.SubURL = u
+		newSubURL = u
 	}
+	s.cfg.Mu.Lock()
+	s.cfg.PanelToken = lr.Token
+	if newSubURL != "" {
+		s.cfg.SubURL = newSubURL
+	}
+	s.cfg.Mu.Unlock()
 	_ = store.Save()
 	return true
 }
 
 // maybeAutoRefresh 到点则自动刷新订阅
 func (s *Server) maybeAutoRefresh() {
+	s.cfg.Mu.Lock()
 	hours := s.cfg.SubRefreshHours
+	subURL := s.cfg.SubURL
+	email := s.cfg.PanelEmail
+	secret := s.cfg.PanelSecret
+	last := s.cfg.Account.LastRefresh
+	s.cfg.Mu.Unlock()
+
 	if hours <= 0 {
 		return
 	}
-	if s.cfg.SubURL == "" && (s.cfg.PanelEmail == "" || s.cfg.PanelSecret == "") {
+	if subURL == "" && (email == "" || secret == "") {
 		return
 	}
-	last := s.cfg.Account.LastRefresh
 	if last > 0 && time.Since(time.Unix(last, 0)) < time.Duration(hours)*time.Hour {
 		return
 	}
+	seq := s.bumpSubSeq()
 	rctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	sub, via, finalURL, err := s.fetchSubscription(rctx, s.cfg.SubURL)
+	sub, via, finalURL, err := s.fetchSubscription(rctx, subURL)
 	cancel()
 	if err != nil && s.maybeRelogin() {
 		// 刷新失败且有账号密码：重登一次换新 token 再试（6 小时冷却，避免触发风控）
+		s.cfg.Mu.Lock()
+		subURL = s.cfg.SubURL
+		s.cfg.Mu.Unlock()
 		rctx2, cancel2 := context.WithTimeout(context.Background(), 120*time.Second)
-		sub, via, finalURL, err = s.fetchSubscription(rctx2, s.cfg.SubURL)
+		sub, via, finalURL, err = s.fetchSubscription(rctx2, subURL)
 		cancel2()
 	}
 	if err != nil {
@@ -1712,15 +2208,31 @@ func (s *Server) maybeAutoRefresh() {
 		s.mu.Unlock()
 		return
 	}
-	if finalURL != "" && finalURL != s.cfg.SubURL {
-		s.cfg.SubURL = finalURL
+	if s.currentSubSeq() != seq {
+		return
 	}
-	if n, err := s.applySubscription(sub.Body, sub.UserInfo, "subscription"); err == nil {
-		_ = store.Save()
+	if finalURL == "" {
+		finalURL = subURL
+	}
+	n, _, applied, msg, err := s.applyAndRestartSubscription(seq, sub.Body, sub.UserInfo, "subscription", finalURL, true, false)
+	if err != nil {
+		if errors.Is(err, errSubSeqStale) {
+			return
+		}
 		s.mu.Lock()
-		s.autoMsg = fmt.Sprintf("自动刷新成功（%d 个节点，%s，%s）", n, via, time.Now().Format("01-02 15:04"))
+		s.autoMsg = "自动刷新失败: " + err.Error()
 		s.mu.Unlock()
+		return
 	}
+	s.mu.Lock()
+	if applied {
+		s.autoMsg = fmt.Sprintf("自动刷新成功并重启内核（%d 个节点，%s，%s）", n, via, time.Now().Format("01-02 15:04"))
+	} else if msg != "" {
+		s.autoMsg = msg
+	} else {
+		s.autoMsg = fmt.Sprintf("自动刷新成功（%d 个节点，%s，%s）", n, via, time.Now().Format("01-02 15:04"))
+	}
+	s.mu.Unlock()
 }
 
 // handleSubAuto 设置订阅自动刷新间隔（小时，0=关闭）
@@ -1728,15 +2240,16 @@ func (s *Server) handleSubAuto(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Hours int `json:"hours"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	if in.Hours < 0 || in.Hours > 720 {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "间隔范围 0-720 小时"})
 		return
 	}
+	s.cfg.Mu.Lock()
 	s.cfg.SubRefreshHours = in.Hours
+	s.cfg.Mu.Unlock()
 	_ = store.Save()
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "hours": in.Hours})
 }
@@ -1746,8 +2259,14 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 		Old string `json:"old"`
 		New string `json:"new"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
-	if !store.CheckPassword(s.cfg.AdminPass, in.Old, s.cfg.AdminSalt) {
+	if !decodeJSONBody(w, r, &in) {
+		return
+	}
+	s.cfg.Mu.Lock()
+	oldPass := s.cfg.AdminPass
+	oldSalt := s.cfg.AdminSalt
+	s.cfg.Mu.Unlock()
+	if !store.CheckPassword(oldPass, in.Old, oldSalt) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "原password错误"})
 		return
 	}
@@ -1755,8 +2274,12 @@ func (s *Server) handleAdminPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "新password至少 6 位"})
 		return
 	}
-	s.cfg.AdminSalt = store.RandToken(16)
-	s.cfg.AdminPass = store.HashPassword(in.New, s.cfg.AdminSalt)
+	newSalt := store.RandToken(16)
+	newPass := store.HashPassword(in.New, newSalt)
+	s.cfg.Mu.Lock()
+	s.cfg.AdminSalt = newSalt
+	s.cfg.AdminPass = newPass
+	s.cfg.Mu.Unlock()
 	_ = store.Save()
 	writeJSON(w, 200, map[string]interface{}{"ok": true})
 }
@@ -1826,13 +2349,66 @@ func applyUserInfo(a *store.Account, m map[string]interface{}) {
 	}
 }
 
-// 小工具：对 401 做统一处理
+const maxJSONBody = 4 << 20
+
+var errBodyTooLarge = errors.New("请求体过大（上限 4MB）")
+
+func checkSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]interface{}{"ok": false, "error": "非法来源请求"})
+		return false
+	}
+	return true
+}
+
+func (s *Server) allowMethod(method string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"ok": false, "error": "请求方法不支持"})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if !checkSameOrigin(w, r) {
+				return
+			}
+		}
+		h(w, r)
+	}
+}
+
 func requireBody(r *http.Request, v interface{}) error {
-	b, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if r.Body == nil {
+		return errors.New("请求体为空")
+	}
+	if r.ContentLength > maxJSONBody {
+		return errBodyTooLarge
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBody+1))
 	if err != nil {
 		return err
 	}
+	if len(b) > maxJSONBody {
+		return errBodyTooLarge
+	}
 	return json.Unmarshal(b, v)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, v interface{}) bool {
+	if err := requireBody(r, v); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]interface{}{"ok": false, "error": err.Error()})
+			return false
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "请求格式错误"})
+		return false
+	}
+	return true
 }
 
 var _ = filepath.Join

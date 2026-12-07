@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/flapp
+Environment=FLAPP_AUTOSTART=1
 ExecStart=/opt/flapp/bin/flapp-web -addr 0.0.0.0:8080 -data /opt/flapp/data
 Restart=always
 RestartSec=3

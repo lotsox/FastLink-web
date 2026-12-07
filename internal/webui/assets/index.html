@@ -282,6 +282,7 @@
           <div>
             <label>入口节点（按顺序，可多选）</label>
             <select id="entrySelect" multiple size="12"></select>
+            <div class="muted" id="chainOrderHint" style="margin-top:6px;font-size:12px;"></div>
           </div>
           <div>
             <label>出口节点（落地）</label>
@@ -383,12 +384,13 @@
       <button class="ghost mini" id="closeCustomModal" aria-label="关闭">✕</button>
     </div>
     <div class="modal-tabs" id="customModeTabs">
-      <button type="button" class="active" data-mode="form">表单添加</button>
-      <button type="button" data-mode="links">分享链接</button>
-      <button type="button" data-mode="yaml">Clash YAML</button>
+      <button type="button" class="active" data-mode="form" id="tabCustomForm">表单添加</button>
+      <button type="button" data-mode="links" id="tabCustomLinks">分享链接</button>
+      <button type="button" data-mode="yaml" id="tabCustomYaml">Clash YAML</button>
+      <button type="button" data-mode="edit-yaml" id="tabEditYaml" class="hidden">YAML 源码</button>
     </div>
     <div class="modal-body">
-      <div id="customMode-form" class="custom-pane active">
+      <form id="customMode-form" class="custom-pane active" novalidate>
         <div class="form-row">
           <label>节点名称 *<input id="cnName" placeholder="例如：HK-Custom-01"></label>
           <label>协议类型 *
@@ -413,7 +415,7 @@
           <label class="inline" id="cnSkipCertWrap"><input type="checkbox" id="cnSkipCert"> 跳过证书校验 (skip-cert-verify)</label>
           <label class="inline"><input type="checkbox" id="cnUdp" checked> 启用 UDP</label>
         </div>
-      </div>
+      </form>
 
       <div id="customMode-links" class="custom-pane">
         <p class="muted" style="margin:0 0 8px">每行一条分享链接，支持 <code>ss://</code>、<code>vmess://</code>、<code>trojan://</code>、<code>vless://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code>、<code>socks5://</code>、<code>http://</code>，将以自建节点形式追加，不覆盖现有订阅。</p>
@@ -423,6 +425,11 @@
       <div id="customMode-yaml" class="custom-pane">
         <p class="muted" style="margin:0 0 8px">粘贴 Clash proxies YAML 片段（支持带 <code>proxies:</code> 顶层键或直接 <code>- name: ...</code> 列表）：</p>
         <textarea id="cnYamlText" rows="9" placeholder="proxies:&#10;  - name: custom-ss&#10;    type: ss&#10;    server: 1.2.3.4&#10;    port: 8388&#10;    cipher: aes-256-gcm&#10;    password: secret"></textarea>
+      </div>
+
+      <div id="customMode-edit-yaml" class="custom-pane">
+        <p class="muted" style="margin:0 0 8px">直接编辑单个节点的 Clash 配置（YAML 或 JSON 格式），保存后将完整替换该节点的原始字段：</p>
+        <textarea id="cnEditYamlText" rows="12" class="mono" spellcheck="false"></textarea>
       </div>
       <div class="err" id="customModalErr" style="margin-top:10px"></div>
     </div>

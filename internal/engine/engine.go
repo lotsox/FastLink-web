@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +36,14 @@ type Engine struct {
 	cfgPath   string
 	logPath   string
 	corePath  string
+	dataDir   string
 	apiAddr   string
 	apiSecret string
 	logRing   *ring
 	logFile   *os.File
 	exitCh    chan struct{}
+	stopCh    chan struct{}
+	stopOnce  *sync.Once
 	pidPath   string
 	adopted   bool
 	pidOv     int
@@ -53,7 +57,24 @@ func New(apiAddr, apiSecret string) *Engine {
 func (e *Engine) SetDataDir(dir string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.dataDir = dir
 	e.pidPath = filepath.Join(dir, "core", "core.pid")
+}
+
+// SetCorePath 设置内核可执行文件路径
+func (e *Engine) SetCorePath(p string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p != "" {
+		e.corePath = p
+	}
+}
+
+func coreFileName() string {
+	if runtime.GOOS == "windows" {
+		return "mihomo.exe"
+	}
+	return "mihomo"
 }
 
 // TryAdopt 在上次进程遗留内核仍在运行时接管它（用控制接口 secret 校验身份）
@@ -155,8 +176,12 @@ func (e *Engine) Start(corePath, dataDir string, cfgYAML []byte, probePort int) 
 	}
 
 	exitCh := make(chan struct{})
+	stopCh := make(chan struct{})
+	stopOnce := &sync.Once{}
 	e.mu.Lock()
 	e.exitCh = exitCh
+	e.stopCh = stopCh
+	e.stopOnce = stopOnce
 	e.cmd = cmd
 	e.running = true
 	e.startedAt = time.Now()
@@ -164,6 +189,7 @@ func (e *Engine) Start(corePath, dataDir string, cfgYAML []byte, probePort int) 
 	e.cfgPath = cfgPath
 	e.logPath = logPath
 	e.corePath = corePath
+	e.dataDir = dataDir
 	e.logFile = lf
 	e.adopted = false
 	e.pidOv = 0
@@ -175,33 +201,38 @@ func (e *Engine) Start(corePath, dataDir string, cfgYAML []byte, probePort int) 
 	// 跟踪日志 + 退出
 	go func() {
 		f, err := os.Open(logPath)
-		if err == nil {
-			defer f.Close()
-			r := bufio.NewReader(f)
-			for {
-				line, err := r.ReadString('\n')
-				if line != "" {
-					e.logRing.add(strings.TrimRight(line, "\r\n"))
-				}
-				if err != nil {
-					if err == io.EOF {
-						time.Sleep(200 * time.Millisecond)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		r := bufio.NewReader(f)
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			line, err := r.ReadString('\n')
+			if line != "" {
+				e.logRing.add(strings.TrimRight(line, "\r\n"))
+			}
+			if err != nil {
+				if err == io.EOF {
+					select {
+					case <-stopCh:
+						return
+					case <-time.After(200 * time.Millisecond):
 						continue
 					}
-					break
 				}
-				e.mu.Lock()
-				done := !e.running
-				e.mu.Unlock()
-				if done {
-					break
-				}
+				return
 			}
 		}
 	}()
 
 	go func() {
 		err := cmd.Wait()
+		stopOnce.Do(func() { close(stopCh) })
 		close(exitCh)
 		e.mu.Lock()
 		e.running = false
@@ -220,6 +251,10 @@ func (e *Engine) Start(corePath, dataDir string, cfgYAML []byte, probePort int) 
 		e.mu.Unlock()
 	}()
 
+	if probePort <= 0 {
+		return nil
+	}
+
 	// 启动自检：等待代理端口就绪；内核若提前退出则返回日志
 	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
@@ -233,18 +268,86 @@ func (e *Engine) Start(corePath, dataDir string, cfgYAML []byte, probePort int) 
 			return fmt.Errorf("内核启动失败：\n%s", strings.Join(lines, "\n"))
 		default:
 		}
-		if probePort > 0 {
-			if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", probePort), 400*time.Millisecond); err == nil {
-				c.Close()
-				return nil
-			}
+		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", probePort), 400*time.Millisecond); err == nil {
+			c.Close()
+			return nil
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if probePort > 0 {
-		return fmt.Errorf("内核在 45 秒内未监听端口 %d，请检查日志", probePort)
+	return fmt.Errorf("内核在 45 秒内未监听端口 %d，请检查日志", probePort)
+}
+
+func probeHostFor(listenAddr string) string {
+	switch listenAddr {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "[::1]"
+	default:
+		trimmed := strings.Trim(listenAddr, "[]")
+		if ip := net.ParseIP(trimmed); ip != nil && ip.To4() == nil {
+			return "[" + trimmed + "]"
+		}
+		return listenAddr
 	}
-	return nil
+}
+
+func tcpReady(host string, port int, timeout time.Duration) bool {
+	if port <= 0 {
+		return true
+	}
+	c, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", host, port), timeout)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// StartWithPorts 启动内核并校验双代理端口均就绪
+func (e *Engine) StartWithPorts(ctx context.Context, yamlBytes []byte, listenAddr string, portA, portB int) error {
+	probeHost := probeHostFor(listenAddr)
+	for _, port := range []int{portA, portB} {
+		if port > 0 && tcpReady(probeHost, port, 400*time.Millisecond) {
+			return fmt.Errorf("端口 %d 已被占用（%s:%d），请先结束占用进程或换端口", port, probeHost, port)
+		}
+	}
+
+	e.mu.Lock()
+	corePath := e.corePath
+	dataDir := e.dataDir
+	e.mu.Unlock()
+	if corePath == "" && dataDir != "" {
+		corePath = filepath.Join(dataDir, "core", coreFileName())
+	}
+
+	if err := e.Start(corePath, dataDir, yamlBytes, 0); err != nil {
+		return err
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			_ = e.Stop()
+			return err
+		}
+		if !e.Status().Running {
+			_ = e.Stop()
+			lines := e.logRing.tail(10)
+			return fmt.Errorf("内核启动失败：\n%s", strings.Join(lines, "\n"))
+		}
+		if tcpReady(probeHost, portA, 300*time.Millisecond) && tcpReady(probeHost, portB, 300*time.Millisecond) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			_ = e.Stop()
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	_ = e.Stop()
+	return fmt.Errorf("内核在 10 秒内未监听端口 %d 和 %d", portA, portB)
 }
 
 func (e *Engine) Stop() error {
@@ -254,7 +357,12 @@ func (e *Engine) Stop() error {
 	adopted := e.adopted
 	pidOv := e.pidOv
 	pidPath := e.pidPath
+	stopCh := e.stopCh
+	stopOnce := e.stopOnce
 	e.mu.Unlock()
+	if stopOnce != nil && stopCh != nil {
+		stopOnce.Do(func() { close(stopCh) })
+	}
 	if !running {
 		return nil
 	}
@@ -318,7 +426,7 @@ func (e *Engine) api(ctx context.Context, path string) ([]byte, error) {
 // Delay 通过内核 API 测节点延迟
 func (e *Engine) Delay(ctx context.Context, name, testURL string) (int, error) {
 	if testURL == "" {
-		testURL = "http://cp.cloudflare.com/generate_204"
+		testURL = SpeedTestURL
 	}
 	path := "/proxies/" + urlPathEscape(name) + "/delay?timeout=5000&url=" + urlQueryEscape(testURL)
 	b, err := e.api(ctx, path)

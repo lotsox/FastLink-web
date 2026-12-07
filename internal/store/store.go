@@ -40,9 +40,10 @@ type Config struct {
 	Mu sync.Mutex `json:"-"`
 
 	// Web 管理端
-	AdminUser string `json:"admin_user"`
-	AdminSalt string `json:"admin_salt"`
-	AdminPass string `json:"admin_hash"`
+	AdminUser        string `json:"admin_user"`
+	AdminSalt        string `json:"admin_salt"`
+	AdminPass        string `json:"admin_hash"`
+	InitialAdminPass string `json:"-"`
 
 	// 面板（XBoard / V2Board）
 	PanelBase        string   `json:"panel_base"`
@@ -122,21 +123,29 @@ func Open(dir string) (*Config, error) {
 	cfg := &Config{}
 	b, err := os.ReadFile(path)
 	fresh := false
+	var raw map[string]json.RawMessage
 	if err == nil {
 		if err := json.Unmarshal(b, cfg); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal(b, &raw)
 	} else if errors.Is(err, os.ErrNotExist) {
 		fresh = true
 	} else {
 		return nil, err
 	}
-	defaults(cfg, fresh)
+	_, hasSubRefresh := raw["sub_refresh_hours"]
+	defaults(cfg, fresh, hasSubRefresh)
 	current = cfg
+	if fresh {
+		if err := saveLocked(); err != nil {
+			return nil, err
+		}
+	}
 	return cfg, nil
 }
 
-func defaults(c *Config, fresh bool) {
+func defaults(c *Config, fresh, hasSubRefresh bool) {
 	if c.AdminUser == "" {
 		c.AdminUser = "admin"
 	}
@@ -144,7 +153,12 @@ func defaults(c *Config, fresh bool) {
 		c.AdminSalt = randToken(16)
 	}
 	if c.AdminPass == "" {
-		c.AdminPass = HashPassword(randAlnum(12), c.AdminSalt)
+		if fresh {
+			c.InitialAdminPass = randAlnum(12)
+			c.AdminPass = HashPassword(c.InitialAdminPass, c.AdminSalt)
+		} else {
+			c.AdminPass = HashPassword(randAlnum(12), c.AdminSalt)
+		}
 	}
 	if c.ListenAddr == "" {
 		c.ListenAddr = "0.0.0.0"
@@ -175,7 +189,7 @@ func defaults(c *Config, fresh bool) {
 	if c.SubUA == "" {
 		c.SubUA = "mihomo/1.19.0"
 	}
-	if c.SubRefreshHours == 0 {
+	if (fresh || !hasSubRefresh) && c.SubRefreshHours == 0 {
 		c.SubRefreshHours = 12
 	}
 	if c.APIPrefix == "" {
@@ -243,6 +257,18 @@ func ExportState() (key, name string, portA, portB bool) {
 	return current.ExportKey, current.ExportName, current.ExportPortA, current.ExportPortB
 }
 
+// ExportConfig 返回订阅导出与入口配置的一致快照。
+func ExportConfig() (key, name, user, pass, publicHost string, portA, portB int, enabledA, enabledB bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	if current == nil {
+		return "", "", "", "", "", 0, 0, false, false
+	}
+	current.Mu.Lock()
+	defer current.Mu.Unlock()
+	return current.ExportKey, current.ExportName, current.AuthUser, current.AuthPass, current.PublicHost, current.ListenPort, current.ListenPortB, current.ExportPortA, current.ExportPortB
+}
+
 // SetExport 开启或关闭某个端口的订阅导出，返回（必要时新建的）签名密钥。
 // 关闭最后一个端口时连密钥一起清掉，重新开启会得到新密钥。
 func SetExport(port string, enabled bool, name string) (string, error) {
@@ -306,6 +332,17 @@ func randToken(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func randAlnum(n int) string {
+	const charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	b := make([]byte, n)
+	rb := make([]byte, n)
+	_, _ = rand.Read(rb)
+	for i := range b {
+		b[i] = charset[int(rb[i])%len(charset)]
+	}
+	return string(b)
 }
 
 func RandToken(n int) string { return randToken(n) }

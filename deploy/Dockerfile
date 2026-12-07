@@ -24,7 +24,7 @@ RUN apk add --no-cache ca-certificates curl tzdata bash \
 COPY --from=build /out/flapp-web /usr/local/bin/flapp-web
 
 WORKDIR /data
-EXPOSE 8080 7890
+EXPOSE 8080 7890 7891
 VOLUME ["/data"]
 
 ENTRYPOINT ["/usr/local/bin/flapp-web"]

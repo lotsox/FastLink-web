@@ -91,9 +91,13 @@ func main() {
 			log.Printf("已设置 Web 管理密码")
 		}
 	}
+	if cfg.InitialAdminPass != "" && *adminPw == "" && !*setOnly {
+		log.Printf("首次启动已生成随机 Web 管理密码: %s（请登录后及时修改）", cfg.InitialAdminPass)
+	}
 
 	eng := engine.New(cfg.APIAddr, cfg.APISecret)
 	eng.SetDataDir(dir)
+	eng.SetCorePath(cfg.CorePath)
 	if *setOnly {
 		return
 	}
@@ -108,25 +112,7 @@ func main() {
 
 	// 启动时若配置了自动运行则拉起内核
 	if os.Getenv("FLAPP_AUTOSTART") == "1" && len(cfg.Nodes) > 0 {
-		go func() {
-			time.Sleep(1 * time.Second)
-			res, err := engine.BuildConfig(cfg, cfg.Nodes, cfg.EntryNodes, cfg.ExitNode)
-			if err != nil {
-				log.Printf("自动启动失败: %v", err)
-				return
-			}
-			for _, w := range res.Warnings {
-				log.Printf("配置提示: %s", w)
-			}
-			if cfg.LearnHostIPs(res.HostIPs) {
-				_ = store.Save()
-			}
-			if err := eng.Start(cfg.CorePath, dir, res.YAML, cfg.ListenPort); err != nil {
-				log.Printf("自动启动失败: %v", err)
-			} else {
-				log.Printf("内核已自动启动")
-			}
-		}()
+		go srv.AutoStart()
 	}
 
 	srv.StartBackground(context.Background())

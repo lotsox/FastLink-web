@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
@@ -48,7 +49,7 @@ type exportTarget struct {
 
 // exportInfo 给 /api/state 用：前端据此决定按钮可用性
 func exportInfo() map[string]any {
-	key, name, a, b := store.ExportState()
+	key, name, _, _, _, _, _, a, b := store.ExportConfig()
 	if name == "" {
 		name = defaultExportName
 	}
@@ -68,18 +69,15 @@ func normalizeExportPort(p string) (string, bool) {
 
 // exportTarget 根据 PublicHost / 请求 Host 和端口配置组装目标
 func (s *Server) exportTarget(port, requestHost string) (exportTarget, bool) {
-	cfg := s.cfg
-	cfg.Mu.Lock()
+	_, rawName, user, pass, publicHost, portA, portB, _, _ := store.ExportConfig()
 	label := "A"
-	listenPort := cfg.ListenPort
+	listenPort := portA
 	if port == "b" {
 		label = "B"
-		listenPort = cfg.ListenPortB
+		listenPort = portB
 	}
-	host := strings.TrimSpace(cfg.PublicHost)
-	user, pass := cfg.AuthUser, cfg.AuthPass
-	name := strings.TrimSpace(cfg.ExportName)
-	cfg.Mu.Unlock()
+	host := strings.TrimSpace(publicHost)
+	name := strings.TrimSpace(rawName)
 
 	if host == "" {
 		host = requestHost
@@ -136,6 +134,9 @@ func (s *Server) handleClashExportLink(w http.ResponseWriter, r *http.Request) {
 	)
 	switch r.Method {
 	case http.MethodPost, http.MethodDelete:
+		if !checkSameOrigin(w, r) {
+			return
+		}
 		mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if mediaType != "application/json" {
 			writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "请使用 JSON 请求"})
@@ -145,8 +146,7 @@ func (s *Server) handleClashExportLink(w http.ResponseWriter, r *http.Request) {
 			Port string `json:"port"`
 			Name string `json:"name"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		if !decodeJSONBody(w, r, &in) {
 			return
 		}
 		port, ok = normalizeExportPort(in.Port)
@@ -341,10 +341,19 @@ func (s *Server) restartIfRunning(baseMsg string) string {
 func (s *Server) handleCustomNode(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
+		if !checkSameOrigin(w, r) {
+			return
+		}
 		s.handleCustomNodePost(w, r)
 	case http.MethodPut:
+		if !checkSameOrigin(w, r) {
+			return
+		}
 		s.handleCustomNodePut(w, r)
 	case http.MethodDelete:
+		if !checkSameOrigin(w, r) {
+			return
+		}
 		s.handleCustomNodeDelete(w, r)
 	default:
 		w.Header().Set("Allow", "POST, PUT, DELETE")
@@ -358,9 +367,9 @@ func (s *Server) handleCustomNodePost(w http.ResponseWriter, r *http.Request) {
 		Node  customNodePayload `json:"node"`
 		Links string            `json:"links"`
 		YAML  string            `json:"yaml"`
+		Text  string            `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
@@ -378,7 +387,11 @@ func (s *Server) handleCustomNodePost(w http.ResponseWriter, r *http.Request) {
 		}
 		parsed = []store.Node{n}
 	case "links":
-		nodes, errs := subparse.ParseShareLinks(in.Links)
+		linksText := in.Links
+		if strings.TrimSpace(linksText) == "" {
+			linksText = in.Text
+		}
+		nodes, errs := subparse.ParseShareLinks(linksText)
 		if len(nodes) == 0 {
 			errMsg := "未解析到任何有效节点"
 			if len(errs) > 0 {
@@ -389,7 +402,11 @@ func (s *Server) handleCustomNodePost(w http.ResponseWriter, r *http.Request) {
 		}
 		parsed = nodes
 	case "yaml":
-		nodes, err := parseCustomYAML(in.YAML)
+		yamlText := in.YAML
+		if strings.TrimSpace(yamlText) == "" {
+			yamlText = in.Text
+		}
+		nodes, err := parseCustomYAML(yamlText)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -444,21 +461,64 @@ func (s *Server) handleCustomNodePost(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCustomNodePut(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		OrigName string            `json:"orig_name"`
-		Node     customNodePayload `json:"node"`
+		Mode         string            `json:"mode"`
+		OrigName     string            `json:"orig_name"`
+		OriginalName string            `json:"original_name"`
+		Node         customNodePayload `json:"node"`
+		ManagedKeys  []string          `json:"managed_keys"`
+		YAML         string            `json:"yaml"`
+		Text         string            `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
-		return
-	}
-	updated, err := buildCustomNode(in.Node)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	if !decodeJSONBody(w, r, &in) {
 		return
 	}
 	origName := strings.TrimSpace(in.OrigName)
 	if origName == "" {
-		origName = updated.Name
+		origName = strings.TrimSpace(in.OriginalName)
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == "" {
+		if strings.TrimSpace(in.Node.Name) == "" && (strings.TrimSpace(in.YAML) != "" || strings.TrimSpace(in.Text) != "") {
+			mode = "yaml"
+		} else {
+			mode = "form"
+		}
+	}
+
+	var (
+		parsedNode store.Node
+		err        error
+	)
+	switch mode {
+	case "form":
+		parsedNode, err = buildCustomNode(in.Node)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	case "yaml":
+		yamlText := in.YAML
+		if strings.TrimSpace(yamlText) == "" {
+			yamlText = in.Text
+		}
+		nodes, perr := parseCustomYAML(yamlText)
+		if perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": perr.Error()})
+			return
+		}
+		if len(nodes) != 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "YAML 模式下请提供单个节点"})
+			return
+		}
+		parsedNode = nodes[0]
+		parsedNode.Custom = true
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "不支持的编辑模式"})
+		return
+	}
+
+	if origName == "" {
+		origName = parsedNode.Name
 	}
 
 	s.cfg.Mu.Lock()
@@ -474,22 +534,46 @@ func (s *Server) handleCustomNodePut(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "节点不存在"})
 		return
 	}
-	if origName != updated.Name {
+	if origName != parsedNode.Name {
 		for i, n := range s.cfg.Nodes {
-			if i != idx && n.Name == updated.Name {
+			if i != idx && n.Name == parsedNode.Name {
 				s.cfg.Mu.Unlock()
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "节点名称已存在: " + updated.Name})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "节点名称已存在: " + parsedNode.Name})
 				return
 			}
 		}
 		for i, e := range s.cfg.EntryNodes {
 			if e == origName {
-				s.cfg.EntryNodes[i] = updated.Name
+				s.cfg.EntryNodes[i] = parsedNode.Name
 			}
 		}
 		if s.cfg.ExitNode == origName {
-			s.cfg.ExitNode = updated.Name
+			s.cfg.ExitNode = parsedNode.Name
 		}
+	}
+
+	updated := parsedNode
+	if mode == "form" {
+		existing := s.cfg.Nodes[idx]
+		merged := cloneRawMap(existing.Raw)
+		if len(in.ManagedKeys) > 0 {
+			for _, k := range in.ManagedKeys {
+				if v, ok := in.Node.Raw[k]; ok {
+					merged[k] = v
+				} else {
+					delete(merged, k)
+				}
+			}
+		} else {
+			for k, v := range in.Node.Raw {
+				merged[k] = v
+			}
+		}
+		merged["name"] = updated.Name
+		merged["type"] = updated.Type
+		merged["server"] = updated.Server
+		merged["port"] = updated.Port
+		updated.Raw = merged
 	}
 	s.cfg.Nodes[idx] = updated
 	s.cfg.Mu.Unlock()
@@ -499,7 +583,7 @@ func (s *Server) handleCustomNodePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	msg := s.restartIfRunning("已更新节点")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "node": updated})
 }
 
 func (s *Server) handleCustomNodeDelete(w http.ResponseWriter, r *http.Request) {
@@ -508,7 +592,12 @@ func (s *Server) handleCustomNodeDelete(w http.ResponseWriter, r *http.Request) 
 		var in struct {
 			Name string `json:"name"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err == nil {
+		if err := requireBody(r, &in); err != nil {
+			if errors.Is(err, errBodyTooLarge) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		} else {
 			name = strings.TrimSpace(in.Name)
 		}
 	}
@@ -553,6 +642,7 @@ func (s *Server) handleNodesClash(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		q := r.URL.Query()
+		hasNames := q.Has("names")
 		if raw := strings.TrimSpace(q.Get("names")); raw != "" {
 			for _, part := range strings.Split(raw, ",") {
 				if p := strings.TrimSpace(part); p != "" {
@@ -560,29 +650,48 @@ func (s *Server) handleNodesClash(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if hasNames && len(names) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未选中任何节点"})
+			return
+		}
 		co := strings.ToLower(strings.TrimSpace(q.Get("custom_only")))
 		customOnly = co == "1" || co == "true"
 		group = strings.TrimSpace(q.Get("group"))
+		if group == "" {
+			group = strings.TrimSpace(q.Get("group_name"))
+		}
 		dl := strings.ToLower(strings.TrimSpace(q.Get("download")))
 		download = dl == "1" || dl == "true"
 	case http.MethodPost:
-		var in struct {
-			Names      []string `json:"names"`
-			CustomOnly bool     `json:"custom_only"`
-			Group      string   `json:"group"`
-			Download   bool     `json:"download"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		if !checkSameOrigin(w, r) {
 			return
 		}
-		for _, n := range in.Names {
-			if t := strings.TrimSpace(n); t != "" {
-				names = append(names, t)
+		var in struct {
+			Names      *[]string `json:"names"`
+			CustomOnly bool      `json:"custom_only"`
+			Group      string    `json:"group"`
+			GroupName  string    `json:"group_name"`
+			Download   bool      `json:"download"`
+		}
+		if !decodeJSONBody(w, r, &in) {
+			return
+		}
+		if in.Names != nil {
+			for _, n := range *in.Names {
+				if t := strings.TrimSpace(n); t != "" {
+					names = append(names, t)
+				}
+			}
+			if len(names) == 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未选中任何节点"})
+				return
 			}
 		}
 		customOnly = in.CustomOnly
 		group = strings.TrimSpace(in.Group)
+		if group == "" {
+			group = strings.TrimSpace(in.GroupName)
+		}
 		download = in.Download
 	default:
 		w.Header().Set("Allow", "GET, POST")
@@ -607,6 +716,11 @@ func (s *Server) handleNodesClash(w http.ResponseWriter, r *http.Request) {
 		selected = append(selected, n)
 	}
 	s.cfg.Mu.Unlock()
+
+	if len(selected) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "没有可导出的节点"})
+		return
+	}
 
 	body, err := subparse.NodesToClashYAML(selected, group)
 	if err != nil {

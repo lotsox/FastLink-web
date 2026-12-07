@@ -1,13 +1,17 @@
 services:
   flapp-web:
-    build: .
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     image: flapp-web:latest
     container_name: flapp-web
     restart: unless-stopped
     ports:
       - "8080:8080"   # Web 管理端
-      - "7890:7890"   # 代理入口（HTTP/SOCKS5 混合，带鉴权）
+      - "7890:7890"   # 代理入口 A（HTTP/SOCKS5 混合，带鉴权）
+      - "7891:7891"   # 代理入口 B（链式代理，HTTP/SOCKS5 混合，带鉴权）
     volumes:
       - ./data:/data
     environment:
       - TZ=Asia/Shanghai
+      - FLAPP_AUTOSTART=1

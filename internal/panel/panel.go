@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +42,7 @@ type Client struct {
 
 func New(fetchProxy string) *Client {
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: os.Getenv("FLAPP_PANEL_INSECURE") == "1"},
 		MaxIdleConnsPerHost: 4,
 		DialContext:         dialAnyIP,
 		ForceAttemptHTTP2:   true,
@@ -496,8 +497,9 @@ func xorBytes(in, key []byte) []byte {
 func snippet(b []byte) string {
 	s := strings.TrimSpace(string(b))
 	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > 200 {
-		s = s[:200] + "…"
+	r := []rune(s)
+	if len(r) > 200 {
+		return string(r[:200]) + "…"
 	}
 	return s
 }

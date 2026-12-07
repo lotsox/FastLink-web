@@ -250,15 +250,20 @@ func dedupe(in []string) []string {
 
 func shortName(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 18 {
-		return s[:18] + "…"
+	r := []rune(s)
+	if len(r) > 18 {
+		return string(r[:18]) + "…"
 	}
 	return s
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n]
+	return string(r[:n])
 }

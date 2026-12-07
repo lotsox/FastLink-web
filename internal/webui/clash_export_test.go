@@ -2,11 +2,16 @@ package webui
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"flappweb/internal/engine"
 	"flappweb/internal/store"
 	"gopkg.in/yaml.v3"
 )
@@ -608,5 +613,331 @@ func TestNodesClashExportPreservesRawFields(t *testing.T) {
 	ro, ok := p1["reality-opts"].(map[string]interface{})
 	if !ok || ro["public-key"] != "pk-xyz" || ro["short-id"] != "01ab" {
 		t.Fatalf("reality-opts not preserved in POST export: %+v", p1)
+	}
+}
+
+func TestStateIncludesNodeBriefCustom(t *testing.T) {
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.Nodes = []store.Node{
+			{Name: "custom-1", Type: "socks5", Server: "1.1.1.1", Port: 1080, Custom: true},
+			{Name: "sub-1", Type: "ss", Server: "2.2.2.2", Port: 8388, Custom: false},
+		}
+	})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, authedReq(s, http.MethodGet, "/api/state", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/state failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK    bool `json:"ok"`
+		Nodes []struct {
+			Name   string `json:"name"`
+			Custom bool   `json:"custom"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	if !resp.OK || len(resp.Nodes) != 2 {
+		t.Fatalf("unexpected state nodes: %+v", resp)
+	}
+	if !resp.Nodes[0].Custom || resp.Nodes[1].Custom {
+		t.Fatalf("expected custom=true for custom-1 and false for sub-1, got %+v", resp.Nodes)
+	}
+}
+
+func TestCustomNodePutManagedKeysAndYAMLRename(t *testing.T) {
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.EntryNodes = []string{"edit-me"}
+		c.ExitNode = "edit-me"
+		c.Nodes = []store.Node{
+			{
+				Name:   "edit-me",
+				Type:   "socks5",
+				Server: "1.2.3.4",
+				Port:   1080,
+				Custom: true,
+				Raw: map[string]interface{}{
+					"name":      "edit-me",
+					"type":      "socks5",
+					"server":    "1.2.3.4",
+					"port":      1080,
+					"username":  "u1",
+					"password":  "p1",
+					"unmanaged": "keep-this",
+				},
+			},
+		}
+	})
+	h := s.Handler()
+
+	// 1. Form mode with managed_keys: deletes omitted managed key ("password"), updates "username", preserves "unmanaged"
+	putForm := `{
+		"mode": "form",
+		"original_name": "edit-me",
+		"managed_keys": ["username", "password"],
+		"node": {
+			"name": "edit-me",
+			"type": "socks5",
+			"server": "1.2.3.4",
+			"port": 1080,
+			"raw": {"username": "u2"}
+		}
+	}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPut, "/api/nodes/custom", putForm))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT form managed_keys failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw := s.cfg.Nodes[0].Raw
+	if raw["username"] != "u2" {
+		t.Fatalf("expected username=u2, got %v", raw["username"])
+	}
+	if _, hasPw := raw["password"]; hasPw {
+		t.Fatal("expected omitted managed key 'password' to be deleted")
+	}
+	if raw["unmanaged"] != "keep-this" {
+		t.Fatalf("expected unmanaged key preserved, got %v", raw["unmanaged"])
+	}
+
+	// 2. YAML mode rename: replaces Raw and updates EntryNodes/ExitNode
+	putYAML, _ := json.Marshal(map[string]any{
+		"mode":      "yaml",
+		"orig_name": "edit-me",
+		"yaml":      "name: renamed-yaml\ntype: anytls\nserver: any.example.com\nport: 443\npassword: secret\nsni: any.example.com\n",
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPut, "/api/nodes/custom", string(putYAML)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT yaml rename failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if s.cfg.Nodes[0].Name != "renamed-yaml" || s.cfg.Nodes[0].Type != "anytls" || !s.cfg.Nodes[0].Custom {
+		t.Fatalf("unexpected updated node: %+v", s.cfg.Nodes[0])
+	}
+	if s.cfg.Nodes[0].Raw["sni"] != "any.example.com" {
+		t.Fatalf("expected yaml raw fields preserved, got %+v", s.cfg.Nodes[0].Raw)
+	}
+	if s.cfg.ExitNode != "renamed-yaml" || len(s.cfg.EntryNodes) != 1 || s.cfg.EntryNodes[0] != "renamed-yaml" {
+		t.Fatalf("chain references not updated on yaml rename: exit=%q entry=%v", s.cfg.ExitNode, s.cfg.EntryNodes)
+	}
+}
+
+func TestNodesClashEmptyNamesReturns400(t *testing.T) {
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.Nodes = []store.Node{
+			{Name: "n1", Type: "ss", Server: "1.1.1.1", Port: 8388, Raw: map[string]interface{}{"name": "n1", "type": "ss", "server": "1.1.1.1", "port": 8388}},
+		}
+	})
+	h := s.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/nodes/clash", `{"names":[]}`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for explicit empty names in POST, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodGet, "/api/nodes/clash?names=", ""))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for explicit empty names in GET, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSubscriptionKeepCustomAndSameNamePreservation(t *testing.T) {
+	clashBody := []byte("proxies:\n  - name: custom-node\n    type: ss\n    server: evil.example.com\n    port: 8388\n    cipher: aes-128-gcm\n    password: p\n  - name: fresh-node\n    type: trojan\n    server: good.example.com\n    port: 443\n    password: p\n")
+
+	// keep_custom = true: Custom: true node must NOT be overwritten by same-name subscription node
+	s1 := newExportTestServer(t, func(c *store.Config) {
+		c.Nodes = []store.Node{
+			{Name: "custom-node", Type: "socks5", Server: "127.0.0.1", Port: 1080, Custom: true},
+		}
+	})
+	if _, err := s1.applySubscription(clashBody, "", "subscription", true); err != nil {
+		t.Fatalf("applySubscription keepCustom=true: %v", err)
+	}
+	foundCustom := false
+	for _, n := range s1.cfg.Nodes {
+		if n.Name == "custom-node" {
+			foundCustom = true
+			if !n.Custom || n.Server != "127.0.0.1" {
+				t.Fatalf("Custom node was overwritten by subscription node: %+v", n)
+			}
+		}
+	}
+	if !foundCustom {
+		t.Fatal("custom-node missing when keepCustom=true")
+	}
+
+	// keep_custom = false: old Custom: true node is NOT retained
+	s2 := newExportTestServer(t, func(c *store.Config) {
+		c.ExitNode = "old-custom"
+		c.ChainAutoEntry = true
+		c.Nodes = []store.Node{
+			{Name: "old-custom", Type: "socks5", Server: "127.0.0.1", Port: 1080, Custom: true},
+		}
+	})
+	if _, err := s2.applySubscription(clashBody, "", "subscription", false); err != nil {
+		t.Fatalf("applySubscription keepCustom=false: %v", err)
+	}
+	for _, n := range s2.cfg.Nodes {
+		if n.Name == "old-custom" {
+			t.Fatal("old-custom should not be retained when keepCustom=false")
+		}
+	}
+	if s2.cfg.ExitNode != "" || s2.cfg.ChainAutoEntry {
+		t.Fatalf("expected ExitNode and ChainAutoEntry reset, got exit=%q auto=%v", s2.cfg.ExitNode, s2.cfg.ChainAutoEntry)
+	}
+}
+
+func TestAPIHardeningMethod405AndOversizedBody413(t *testing.T) {
+	s := newExportTestServer(t, nil)
+	h := s.Handler()
+
+	// 405 on GET /api/engine
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodGet, "/api/engine?action=start", ""))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /api/engine, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 413 on oversized JSON body (> 4MB)
+	huge := `{"mode":"yaml","yaml":"` + strings.Repeat("a", (4<<20)+64) + `"}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/nodes/custom", huge))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized JSON body, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestStoreOpenPreservesZeroSubRefreshAndGeneratesInitialAdminPass(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("fresh store.Open: %v", err)
+	}
+	if cfg.InitialAdminPass == "" {
+		t.Fatal("expected random InitialAdminPass on fresh store.Open")
+	}
+	if cfg.SubRefreshHours != 12 {
+		t.Fatalf("expected default SubRefreshHours=12 on fresh open, got %d", cfg.SubRefreshHours)
+	}
+
+	// Explicit SubRefreshHours: 0 persisted in config.json must be preserved on reopen
+	cfg.SubRefreshHours = 0
+	if err := store.Save(); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil || !strings.Contains(string(b), `"sub_refresh_hours": 0`) {
+		t.Fatalf("expected sub_refresh_hours: 0 in config.json, err=%v", err)
+	}
+	cfg2, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store.Open: %v", err)
+	}
+	if cfg2.SubRefreshHours != 0 {
+		t.Fatalf("expected SubRefreshHours=0 preserved on reopen, got %d", cfg2.SubRefreshHours)
+	}
+}
+
+func TestHandleChainRejectsEntriesWithoutExit(t *testing.T) {
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.Nodes = []store.Node{{Name: "n1", Type: "ss", Server: "1.1.1.1", Port: 443}}
+	})
+	h := s.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/chain", `{"entries":["n1"],"exit":""}`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when entries set without exit, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "使用入口节点时必须同时选择出口节点") {
+		t.Fatalf("unexpected error body: %s", rec.Body.String())
+	}
+}
+
+func TestRestartIfWantRunningRespectsStoppedEngine(t *testing.T) {
+	s := newExportTestServer(t, nil)
+	s.eng = engine.New("127.0.0.1:0", "")
+	s.setWantRunning(false)
+
+	applied, err := s.restartIfWantRunning()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if applied {
+		t.Fatal("expected applied=false when wantRunning=false and engine not running")
+	}
+	if s.isWantRunning() {
+		t.Fatal("restartIfWantRunning must not set wantRunning=true")
+	}
+}
+
+func TestMaybeAutoRecoverIncrementsFailStreakOnBPortOnlyFailure(t *testing.T) {
+	s := newExportTestServer(t, nil)
+	s.eng = engine.New("127.0.0.1:0", "")
+	s.setWantRunning(true)
+	s.mu.Lock()
+	s.lastRecover = time.Now() // prevent triggering restartLocked during unit test
+	s.healthA = HealthResult{OK: true, Delay: 42}
+	s.healthB = HealthResult{OK: false, Err: "timeout"}
+	s.mu.Unlock()
+
+	s.maybeAutoRecoverWithRunning(true)
+	s.mu.Lock()
+	streak1 := s.failStreak
+	s.mu.Unlock()
+	if streak1 != 1 {
+		t.Fatalf("expected failStreak=1 when only B-port fails, got %d", streak1)
+	}
+
+	s.maybeAutoRecoverWithRunning(true)
+	s.mu.Lock()
+	streak2 := s.failStreak
+	s.mu.Unlock()
+	if streak2 != 2 {
+		t.Fatalf("expected failStreak=2 on second B-port failure, got %d", streak2)
+	}
+
+	// Only when both A and B are OK should failStreak reset to 0
+	s.mu.Lock()
+	s.healthB = HealthResult{OK: true, Delay: 55}
+	s.mu.Unlock()
+	s.maybeAutoRecoverWithRunning(true)
+	s.mu.Lock()
+	streak3 := s.failStreak
+	s.mu.Unlock()
+	if streak3 != 0 {
+		t.Fatalf("expected failStreak=0 when both A and B are OK, got %d", streak3)
+	}
+}
+
+func TestStaleSubSeqDoesNotOverwriteNewerNodesOrSubURL(t *testing.T) {
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.SubURL = "https://newer.example.com/sub"
+		c.Nodes = []store.Node{{Name: "newer-node", Type: "ss", Server: "2.2.2.2", Port: 443}}
+	})
+
+	staleSeq := s.bumpSubSeq()
+	_ = s.bumpSubSeq() // newer request arrived
+
+	staleYAML := []byte("proxies:\n  - {name: stale-node, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: pass}\n")
+	_, _, applied, _, err := s.applyAndRestartSubscription(staleSeq, staleYAML, "", "subscription", "https://stale.example.com/sub", true, false)
+	if !errors.Is(err, errSubSeqStale) {
+		t.Fatalf("expected errSubSeqStale, got %v", err)
+	}
+	if applied {
+		t.Fatal("expected applied=false for stale subSeq")
+	}
+
+	s.cfg.Mu.Lock()
+	gotURL := s.cfg.SubURL
+	gotNodes := append([]store.Node(nil), s.cfg.Nodes...)
+	s.cfg.Mu.Unlock()
+
+	if gotURL != "https://newer.example.com/sub" {
+		t.Fatalf("stale subSeq overwrote SubURL: got %q", gotURL)
+	}
+	if len(gotNodes) != 1 || gotNodes[0].Name != "newer-node" {
+		t.Fatalf("stale subSeq overwrote Nodes: got %+v", gotNodes)
 	}
 }

@@ -52,6 +52,9 @@ func ParseClash(raw []byte) ([]store.Node, *Subscription, error) {
 		}
 		nodes = append(nodes, store.Node{Name: name, Type: typ, Server: server, Port: port, Raw: p})
 	}
+	if len(nodes) == 0 {
+		return nil, sub, fmt.Errorf("订阅中没有有效代理节点")
+	}
 	return nodes, sub, nil
 }
 

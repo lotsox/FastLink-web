@@ -140,3 +140,23 @@ proxies:
 		t.Fatalf("round-trip count = %d, want 2", len(roundTrip))
 	}
 }
+
+func TestParseClashZeroValidNodes(t *testing.T) {
+	inputYAML := `
+proxies:
+  - name: ""
+    type: ss
+  - name: MissingType
+    server: 1.2.3.4
+`
+	nodes, sub, err := ParseClash([]byte(inputYAML))
+	if err == nil {
+		t.Fatalf("expected error for zero valid nodes, got nodes=%d", len(nodes))
+	}
+	if !strings.Contains(err.Error(), "订阅中没有有效代理节点") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sub == nil {
+		t.Fatalf("expected non-nil subscription metadata")
+	}
+}
