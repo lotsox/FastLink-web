@@ -14,6 +14,7 @@ const DIRTY_SELECTORS = [
   "#subAuto", "#exportName", "#speedHours",
   "#inListen", "#inHost", "#inPort", "#inPortB", "#inUser", "#inPass",
   "#autoEntry", "#entrySelect", "#exitSelect",
+  "#switchASelect", "#switchBSelect",
 ];
 
 function bindDirtyTracking() {
@@ -231,6 +232,39 @@ function entryURL(port, withRealPass) {
   const pw = (withRealPass || SHOW_PASS) ? i.password : "••••••";
   return `http://${i.user}:${pw}@${entryHost()}:${port}`;
 }
+function udpBadgeHtml(h) {
+  const st = (h && h.udp_status) || "";
+  const err = (h && h.udp_err) || "";
+  const title = err ? ` title="${escAttr(err)}"` : "";
+  if (st === "ok") return `<span class="tag ok"${title}>TCP+UDP</span>`;
+  if (st === "tcp_only") return `<span class="tag warn"${title}>仅 TCP</span>`;
+  return `<span class="tag muted"${title}>UDP 未验证</span>`;
+}
+function udpHealthText(h) {
+  const st = (h && h.udp_status) || "";
+  if (st === "ok") return "TCP+UDP";
+  if (st === "tcp_only") return "仅 TCP";
+  if (st === "timeout") return "UDP 超时";
+  return "";
+}
+function populateSwitchSelect(sel, options, selectedVal, isA) {
+  const el = $(sel);
+  if (!el) return;
+  const opts = Array.isArray(options) ? options : [];
+  const prevVal = el.value;
+  const dirty = isDirty(el);
+  el.innerHTML = opts.map((opt) => {
+    const label = isA && opt === "BEST" ? "自动最低延迟 (BEST)" : opt;
+    return `<option value="${escAttr(opt)}">${esc(label)}</option>`;
+  }).join("");
+  if (dirty && opts.includes(prevVal)) {
+    el.value = prevVal;
+  } else if (selectedVal && opts.includes(selectedVal)) {
+    el.value = selectedVal;
+  }
+  el.disabled = opts.length === 0;
+}
+
 function renderEntry() {
   const i = STATE.inbound || {};
   const r = STATE.routes || {};
@@ -241,12 +275,44 @@ function renderEntry() {
   let bNode;
   if (!b.now) {
     bNode = "内核未运行 / 未选到链路";
-  } else if ((STATE.chain || {}).auto_entry) {
+  } else if (b.is_chain && (STATE.chain || {}).auto_entry) {
     bNode = `自动最快 ${b.entry_now || "…"} → ${(STATE.chain || {}).exit || ""}`;
   } else {
     bNode = b.now;
   }
   if (b.delay > 0) bNode += ` · ${b.delay}ms`;
+
+  const aTitle = $("#entryATitle");
+  if (aTitle) aTitle.textContent = a.mode === "manual" ? "手动固定" : "自动最低延迟";
+  const aBadges = $("#entryABadges");
+  if (aBadges) {
+    const modeTag = a.mode === "manual"
+      ? '<span class="tag warn">手动固定</span>'
+      : '<span class="tag ok">自动最快</span>';
+    const legacyTag = a.legacy_a ? '<span class="tag warn">旧内核需重启</span>' : "";
+    aBadges.innerHTML = modeTag + legacyTag + udpBadgeHtml(STATE.health_a);
+  }
+  const aSelected = a.mode === "auto" ? "BEST" : (a.selected || a.now || "BEST");
+  populateSwitchSelect("#switchASelect", a.options, aSelected, true);
+
+  const bTitle = $("#entryBTitle");
+  if (bTitle) bTitle.textContent = b.is_chain ? "链式代理" : (b.is_override ? "直连覆盖" : "直连代理");
+  const bBadges = $("#entryBBadges");
+  if (bBadges) {
+    const modeTag = b.is_chain
+      ? '<span class="tag route-b">链式</span>'
+      : (b.is_override ? '<span class="tag warn">直连覆盖</span>' : '<span class="tag muted">直连</span>');
+    bBadges.innerHTML = modeTag + udpBadgeHtml(STATE.health_b || STATE.health);
+  }
+  const bSelected = b.selected || b.now || "";
+  populateSwitchSelect("#switchBSelect", b.options, bSelected, false);
+  const resetB = $("#resetBBtn");
+  const canResetB = !!(b.chain_name && b.is_override);
+  if (resetB) {
+    resetB.classList.toggle("hidden", !canResetB);
+    resetB.disabled = !canResetB;
+  }
+
   $("#entryANode").textContent = `当前：${aNode}`;
   $("#entryBNode").textContent = `当前：${bNode}`;
   $("#entryAAddr").textContent = entryURL(pa);
@@ -254,6 +320,45 @@ function renderEntry() {
   $("#entryHint").textContent = `地址取自${(i.host || "").trim() ? "「对外地址」设置" : "当前浏览器地址"}，可在「代理入口」页改成域名`;
   renderExportLinks();
 }
+
+async function switchPort(port, name) {
+  if (!name) { toast("请先选择节点", true); return; }
+  const r = await api("/api/node/select", { body: { port, name } });
+  if (!r.ok) {
+    toast(r.error || "切换失败", true);
+    return;
+  }
+  if (STATE) {
+    if (r.routes) STATE.routes = r.routes;
+    if (port === "a") STATE.health_a = null;
+    else if (port === "b") { STATE.health_b = null; STATE.health = null; }
+  }
+  clearDirty(port === "a" ? "#switchASelect" : "#switchBSelect");
+  renderEntry();
+  renderOverview();
+  renderNodes();
+  toast(`已切换 ${port.toUpperCase()} 口：${name === "BEST" ? "自动最低延迟" : name}`);
+  await refreshState();
+}
+
+$("#switchABtn")?.addEventListener("click", async () => {
+  clearDirty("#switchASelect");
+  await switchPort("a", $("#switchASelect")?.value);
+});
+$("#resetABtn")?.addEventListener("click", async () => {
+  clearDirty("#switchASelect");
+  await switchPort("a", "BEST");
+});
+$("#switchBBtn")?.addEventListener("click", async () => {
+  clearDirty("#switchBSelect");
+  await switchPort("b", $("#switchBSelect")?.value);
+});
+$("#resetBBtn")?.addEventListener("click", async () => {
+  const chainName = STATE?.routes?.b?.chain_name;
+  if (!chainName) return;
+  clearDirty("#switchBSelect");
+  await switchPort("b", chainName);
+});
 
 $("#togglePass").addEventListener("click", () => {
   SHOW_PASS = !SHOW_PASS;
@@ -420,9 +525,15 @@ function renderOverview() {
   $("#autoMsg").textContent = ar.message || "";
   setVal("#panelBase", (STATE.panel && STATE.panel.base) || "");
   setVal("#apiPrefix", STATE.api_prefix || "/api/v1");
-  const parts = [];
-  parts.push(hA.checked_at ? (hA.ok ? `A 口 ${hA.delay}ms（${hA.target}）` : `A 口异常：${hA.error}`) : "A 口未检查");
-  parts.push(hB.checked_at ? (hB.ok ? `B 口 ${hB.delay}ms（${hB.target}）` : `B 口异常：${hB.error}`) : "B 口未检查");
+  const fmtHealthPart = (label, h) => {
+    if (!h || !h.checked_at) return `${label}未检查`;
+    const udp = udpHealthText(h);
+    const udpSuffix = udp ? ` · ${udp}` : "";
+    return h.ok
+      ? `${label} TCP ${h.delay}ms${udpSuffix}（${h.target}）`
+      : `${label}异常：${h.error}${udpSuffix}`;
+  };
+  const parts = [fmtHealthPart("A 口", hA), fmtHealthPart("B 口", hB)];
   const hl = $("#healthLine");
   if (hl) {
     hl.textContent = parts.join(" · ");
@@ -464,14 +575,24 @@ function renderNodes() {
   }
   const wrap = document.querySelector(".table-wrap");
   const top = wrap ? wrap.scrollTop : 0;
+  const ra = (STATE.routes || {}).a || {};
+  const rb = (STATE.routes || {}).b || {};
+  const aOpts = Array.isArray(ra.options) && ra.options.length > 0 ? ra.options : null;
+  const bOpts = Array.isArray(rb.options) && rb.options.length > 0 ? rb.options : null;
   $("#nodeTable tbody").innerHTML = rows.map((n) => {
     const d = delays[n.name];
     const dtxt = d === undefined ? "—" : (d > 0 ? d + " ms" : "失败");
     const dcls = d === undefined ? "" : (d > 0 ? (d < 500 ? " ok" : " warn") : " bad");
-    const isA = (STATE.routes || {}).a && STATE.routes.a.now === n.name;
-    const isB = (STATE.chain || {}).auto_entry && (STATE.routes || {}).b && STATE.routes.b.entry_now === n.name;
-    const routeTag = isA ? '<span class="tag route-a">A口</span>' : (isB ? '<span class="tag route-b">B入口</span>' : "");
+    const routeTags = [];
+    if (ra.now === n.name) routeTags.push('<span class="tag route-a">A口</span>');
+    if (rb.is_override && rb.now === n.name) routeTags.push('<span class="tag route-b">B口覆盖</span>');
+    else if (!rb.is_chain && rb.now === n.name) routeTags.push('<span class="tag route-b">B口</span>');
+    if ((STATE.chain || {}).auto_entry && rb.entry_now === n.name) routeTags.push('<span class="tag route-b">B入口</span>');
+    const routeTag = routeTags.join("");
     const customTag = n.custom ? '<span class="tag custom">自建</span>' : "";
+    const proto = (n.type || "").toLowerCase();
+    const canUseA = aOpts ? aOpts.includes(n.name) : !["http", "socks5"].includes(proto);
+    const canUseB = bOpts ? bOpts.includes(n.name) : true;
     const customBtns = n.custom
       ? `<button class="mini" data-act="edit">编辑</button><button class="mini danger" data-act="delete">删除</button>`
       : "";
@@ -483,6 +604,8 @@ function renderNodes() {
         <td class="delay${dcls}" data-delay="${escAttr(n.name)}">${dtxt}</td>
         <td>
           <span class="act-cell">
+            <button class="mini" data-act="use-a"${canUseA ? "" : ' disabled title="A 口不支持该协议节点"'}>切 A 口</button>
+            <button class="mini" data-act="use-b"${canUseB ? "" : ' disabled title="B 口暂不可用"'}>切 B 口</button>
             <button class="mini" data-act="exit">设为出口</button>
             <button class="mini" data-act="entry">加入入口</button>
             <button class="mini" data-act="test">测速</button>
@@ -508,6 +631,8 @@ $("#nodeTable").addEventListener("click", async (e) => {
   const name = btn.closest("tr").dataset.name;
   const act = btn.dataset.act;
   if (act === "test") { await testNode(name); return; }
+  if (act === "use-a") { await switchPort("a", name); return; }
+  if (act === "use-b") { await switchPort("b", name); return; }
   if (act === "exit") {
     const exitEl = $("#exitSelect");
     if (exitEl) { exitEl.value = name; exitEl.dataset.dirty = "1"; }

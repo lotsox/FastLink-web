@@ -28,6 +28,9 @@ func deepCopy(m map[string]interface{}) map[string]interface{} {
 	return out
 }
 
+// GroupAPort 是 A 口（自动/手动混合口）使用的独立 select 代理组名称
+const GroupAPort = "A_PORT"
+
 // BuildConfig 生成 mihomo 配置。
 // 逻辑：若 entries 非空，则 entry1 -> entry2 -> ... -> exit 形成链式代理；
 // 否则直连 exit。
@@ -122,11 +125,20 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 		groupItems = append([]string{exit}, groupItems...)
 	}
 
+	aPortProxies := make([]string, 0, 1+len(bestNames))
+	aPortProxies = append(aPortProxies, "BEST")
+	aPortProxies = append(aPortProxies, bestNames...)
+
 	groups := []map[string]interface{}{
 		{
 			"name":    "PROXY",
 			"type":    "select",
 			"proxies": dedupe(groupItems),
+		},
+		{
+			"name":    GroupAPort,
+			"type":    "select",
+			"proxies": aPortProxies,
 		},
 		{
 			// A 口 / 链式自动入口用这个组：url-test 持续测速，自动落到延迟最低的节点
@@ -157,7 +169,7 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 	c := map[string]interface{}{
 		"mixed-port": 0, // 用 listeners 分别绑定 A/B 两个口
 		"listeners": []map[string]interface{}{
-			{"name": "proxy-a", "type": "mixed", "listen": cfg.ListenAddr, "port": portA, "proxy": "BEST"},
+			{"name": "proxy-a", "type": "mixed", "listen": cfg.ListenAddr, "port": portA, "proxy": GroupAPort},
 			{"name": "proxy-b", "type": "mixed", "listen": cfg.ListenAddr, "port": portB, "proxy": "PROXY"},
 		},
 		"allow-lan":           true,

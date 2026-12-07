@@ -51,9 +51,11 @@ type Server struct {
 	failStreak   int
 	lastRecover  time.Time
 	recoverCount int
-	wantRunning  bool
-	subSeq       uint64
-	restartMu    sync.Mutex
+	wantRunning       bool
+	subSeq            uint64
+	pendingCalibrateB string
+	healthProbeURL    string
+	restartMu         sync.Mutex
 }
 
 func New(cfg *store.Config, eng *engine.Engine) *Server {
@@ -1058,6 +1060,14 @@ func (s *Server) handleChain(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
+	target := res.ChainName
+	if target == "" {
+		target = in.Exit
+	}
+	s.mu.Lock()
+	s.pendingCalibrateB = target
+	s.mu.Unlock()
+
 	msg := "已保存"
 	if s.eng != nil {
 		if ok, err := s.restartIfWantRunning(); err != nil {
@@ -1174,7 +1184,64 @@ func (s *Server) startWithBuiltConfigLocked(snap *store.Config, res *engine.Buil
 	portBVal := portB(snap)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return s.eng.StartWithPorts(ctx, res.YAML, listenAddr, portA, portBVal)
+	if err := s.eng.StartWithPorts(ctx, res.YAML, listenAddr, portA, portBVal); err != nil {
+		return err
+	}
+	s.waitControllerReady(3 * time.Second)
+	s.clearBestOverride(snap.APIAddr, snap.APISecret)
+
+	s.mu.Lock()
+	pendingB := s.pendingCalibrateB
+	s.mu.Unlock()
+	if pendingB != "" {
+		selCtx, selCancel := contextWithTimeout(3 * time.Second)
+		err := s.eng.Select(selCtx, "PROXY", pendingB)
+		selCancel()
+		if err == nil {
+			s.mu.Lock()
+			if s.pendingCalibrateB == pendingB {
+				s.pendingCalibrateB = ""
+			}
+			s.mu.Unlock()
+		}
+	}
+	return nil
+}
+
+func (s *Server) waitControllerReady(timeout time.Duration) {
+	if s.eng == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pctx, pcancel := contextWithTimeout(800 * time.Millisecond)
+		_, err := s.eng.Proxies(pctx)
+		pcancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (s *Server) clearBestOverride(apiAddr, apiSecret string) {
+	if apiAddr == "" {
+		return
+	}
+	ctx, cancel := contextWithTimeout(2 * time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+apiAddr+"/proxies/BEST", nil)
+	if err != nil {
+		return
+	}
+	if apiSecret != "" {
+		req.Header.Set("Authorization", "Bearer "+apiSecret)
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
 }
 
 func (s *Server) restartLocked() error {
@@ -1362,22 +1429,148 @@ func (s *Server) handleSpeedtest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 	var in struct {
+		Port  string `json:"port"`
 		Name  string `json:"name"`
 		Group string `json:"group"`
 	}
 	if !decodeJSONBody(w, r, &in) {
 		return
 	}
-	if in.Group == "" {
-		in.Group = "PROXY"
+	port := strings.ToLower(strings.TrimSpace(in.Port))
+	group := strings.TrimSpace(in.Group)
+	name := strings.TrimSpace(in.Name)
+
+	if port != "" && port != "a" && port != "b" {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "不支持的端口参数"})
+		return
 	}
+	if port == "a" && group != "" && group != engine.GroupAPort {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "port 与 group 参数冲突"})
+		return
+	}
+	if port == "b" && group != "" && group != "PROXY" {
+		writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "port 与 group 参数冲突"})
+		return
+	}
+	if port == "" {
+		switch group {
+		case "", "PROXY":
+			port = "b"
+		case engine.GroupAPort:
+			port = "a"
+		default:
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "不支持的代理组: " + group})
+			return
+		}
+	}
+
+	if s.eng == nil {
+		writeJSON(w, 500, map[string]interface{}{"ok": false, "error": "内核未初始化"})
+		return
+	}
+
 	ctx, cancel := contextWithTimeout(10 * time.Second)
 	defer cancel()
-	if err := s.eng.Select(ctx, in.Group, in.Name); err != nil {
+
+	var targetGroup, targetName string
+	if port == "a" {
+		raw, err := s.eng.Proxies(ctx)
+		if err != nil {
+			writeJSON(w, 500, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		proxies, _ := raw["proxies"].(map[string]interface{})
+		aGroup, hasA := proxies[engine.GroupAPort].(map[string]interface{})
+		if !hasA {
+			writeJSON(w, http.StatusConflict, map[string]interface{}{"ok": false, "error": "当前内核为旧版配置，请重启内核后使用 A 口独立切换"})
+			return
+		}
+		targetGroup = engine.GroupAPort
+		if name == "" || name == "BEST" {
+			targetName = "BEST"
+		} else {
+			aAll := stringSlice(aGroup["all"])
+			valid := false
+			if len(aAll) > 0 {
+				for _, opt := range aAll {
+					if opt == name {
+						valid = true
+						break
+					}
+				}
+			} else {
+				valid = s.isValidAPortNode(name)
+			}
+			if !valid {
+				writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "A 口不支持切换到该节点: " + name})
+				return
+			}
+			targetName = name
+		}
+	} else {
+		if name == "" {
+			writeJSON(w, 400, map[string]interface{}{"ok": false, "error": "请指定要切换的节点"})
+			return
+		}
+		targetGroup = "PROXY"
+		targetName = name
+	}
+
+	s.restartMu.Lock()
+	err := s.eng.Select(ctx, targetGroup, targetName)
+	s.restartMu.Unlock()
+	if err != nil {
 		writeJSON(w, 500, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true})
+
+	delays, _, _ := s.speedState()
+	hA, hB := s.healthState()
+	writeJSON(w, 200, map[string]interface{}{
+		"ok":     true,
+		"routes": s.routeInfo(delays, hA, hB),
+	})
+}
+
+func (s *Server) isValidAPortNode(name string) bool {
+	s.cfg.Mu.Lock()
+	nodes := append([]store.Node(nil), s.cfg.Nodes...)
+	s.cfg.Mu.Unlock()
+	hasNonSelf := false
+	for _, n := range nodes {
+		switch strings.ToLower(n.Type) {
+		case "http", "socks5", "socks":
+		default:
+			hasNonSelf = true
+		}
+	}
+	for _, n := range nodes {
+		if n.Name != name {
+			continue
+		}
+		if hasNonSelf {
+			switch strings.ToLower(n.Type) {
+			case "http", "socks5", "socks":
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func stringSlice(v interface{}) []string {
+	arr, ok := v.([]interface{})
+	if !ok || len(arr) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // handleRuntime 返回内核运行时的代理组状态（当前选中项）
@@ -1632,17 +1825,38 @@ func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
 		add("内核可执行", false, "文件不存在: "+s.cfg.CorePath)
 	}
 
-	// 端口
-	addr := s.cfg.ListenAddr
+	// 端口（A 口与 B 口分别探测 TCP 监听与 SOCKS5 UDP 能力）
+	s.cfg.Mu.Lock()
+	listenAddr := s.cfg.ListenAddr
+	portA := s.cfg.ListenPort
+	portBVal := portB(s.cfg)
+	authUser := s.cfg.AuthUser
+	authPass := s.cfg.AuthPass
+	s.cfg.Mu.Unlock()
+
+	addr := listenAddr
 	if addr == "" || addr == "0.0.0.0" {
 		addr = "127.0.0.1"
 	}
-	listening := false
-	if c, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", addr, s.cfg.ListenPort), 600*time.Millisecond); err == nil {
-		c.Close()
-		listening = true
+	probeSelfPort := func(label string, port int) {
+		listening := false
+		if c, err := net.DialTimeout("tcp", net.JoinHostPort(addr, strconv.Itoa(port)), 600*time.Millisecond); err == nil {
+			c.Close()
+			listening = true
+		}
+		add(label+" 端口监听", listening, fmt.Sprintf("%s:%d", listenAddr, port))
+
+		uctx, ucancel := contextWithTimeout(2 * time.Second)
+		udpStatus, udpErr := engine.ProbeIngressSOCKS5UDP(uctx, listenAddr, port, authUser, authPass, "1.1.1.1:53")
+		ucancel()
+		detail := "udp_status=" + udpStatus
+		if udpErr != nil {
+			detail += " (" + udpErr.Error() + ")"
+		}
+		add(label+" UDP 能力", udpStatus == "ok", detail)
 	}
-	add("代理端口监听", listening, fmt.Sprintf("%s:%d", s.cfg.ListenAddr, s.cfg.ListenPort))
+	probeSelfPort("A 口", portA)
+	probeSelfPort("B 口", portBVal)
 
 	// 内核运行状态
 	st := s.eng.Status()
@@ -1840,55 +2054,117 @@ func (s *Server) handleSpeedAuto(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "hours": in.Hours})
 }
 
+func expectedChainName(exit string, entries []string, autoEntry bool) string {
+	if exit == "" {
+		return ""
+	}
+	short := func(s string) string {
+		s = strings.TrimSpace(s)
+		r := []rune(s)
+		if len(r) > 18 {
+			return string(r[:18]) + "…"
+		}
+		return s
+	}
+	if autoEntry {
+		return "CHAIN 自动最快 → " + short(exit)
+	}
+	if len(entries) > 0 {
+		return "CHAIN " + short(strings.Join(entries, "+")) + " → " + short(exit)
+	}
+	return ""
+}
+
 // routeInfo 返回两个入口当前实际走的节点/链路（首页「对外入口」卡片用）
 func (s *Server) routeInfo(delays map[string]int, hA, hB HealthResult) map[string]interface{} {
+	s.cfg.Mu.Lock()
+	exitNode := s.cfg.ExitNode
+	entryNodes := append([]string(nil), s.cfg.EntryNodes...)
+	chainAutoEntry := s.cfg.ChainAutoEntry
+	s.cfg.Mu.Unlock()
+	expectedChain := expectedChainName(exitNode, entryNodes, chainAutoEntry)
+
 	out := map[string]interface{}{
-		"a": map[string]interface{}{"group": "BEST", "now": "", "delay": 0},
-		"b": map[string]interface{}{"group": "PROXY", "now": "", "delay": 0},
+		"a": map[string]interface{}{"group": engine.GroupAPort, "mode": "auto", "selected": "BEST", "now": "", "options": []string{}, "delay": 0},
+		"b": map[string]interface{}{"group": "PROXY", "now": "", "options": []string{}, "delay": 0, "chain_name": expectedChain, "is_chain": false, "is_override": false},
 	}
 	if s.eng == nil || !s.eng.Status().Running {
 		return out
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := contextWithTimeout(2 * time.Second)
 	defer cancel()
 	raw, err := s.eng.Proxies(ctx)
 	if err != nil {
 		return out
 	}
 	proxies, _ := raw["proxies"].(map[string]interface{})
-	get := func(group string) map[string]interface{} {
-		g, _ := proxies[group].(map[string]interface{})
-		now, _ := g["now"].(string)
-		return map[string]interface{}{"group": group, "now": now, "delay": delays[now]}
-	}
-	out["a"] = get("BEST")
-	out["b"] = get("PROXY")
-	if hA.OK {
-		if m, ok := out["a"].(map[string]interface{}); ok {
-			// 节点已经切换走的话，不要把上一次的延迟盖到新节点头上
-			if m["now"] == hA.Target {
-				m["delay"] = hA.Delay
+	bestG, _ := proxies["BEST"].(map[string]interface{})
+	bestNow, _ := bestG["now"].(string)
+
+	var aInfo map[string]interface{}
+	if aG, ok := proxies[engine.GroupAPort].(map[string]interface{}); ok {
+		aSel, _ := aG["now"].(string)
+		aAll := stringSlice(aG["all"])
+		if aSel == "" || aSel == "BEST" {
+			aInfo = map[string]interface{}{
+				"group":    engine.GroupAPort,
+				"mode":     "auto",
+				"selected": "BEST",
+				"now":      bestNow,
+				"options":  aAll,
+				"delay":    delays[bestNow],
+			}
+		} else {
+			aInfo = map[string]interface{}{
+				"group":    engine.GroupAPort,
+				"mode":     "manual",
+				"selected": aSel,
+				"now":      aSel,
+				"options":  aAll,
+				"delay":    delays[aSel],
 			}
 		}
-	}
-	if hB.OK {
-		if m, ok := out["b"].(map[string]interface{}); ok {
-			if m["now"] == hB.Target {
-				m["delay"] = hB.Delay
-			}
+	} else {
+		aInfo = map[string]interface{}{
+			"group":    "BEST",
+			"legacy_a": true,
+			"mode":     "auto",
+			"selected": "BEST",
+			"now":      bestNow,
+			"options":  []string{"BEST"},
+			"delay":    delays[bestNow],
 		}
 	}
-	s.cfg.Mu.Lock()
-	chainAutoEntry := s.cfg.ChainAutoEntry
-	s.cfg.Mu.Unlock()
-	if chainAutoEntry {
-		if b, ok := out["b"].(map[string]interface{}); ok {
-			if g, ok2 := proxies["BEST"].(map[string]interface{}); ok2 {
-				now, _ := g["now"].(string)
-				b["entry_now"] = now
-			}
-		}
+	if hA.OK && aInfo["now"] == hA.Target {
+		aInfo["delay"] = hA.Delay
 	}
+	out["a"] = aInfo
+
+	proxyG, _ := proxies["PROXY"].(map[string]interface{})
+	proxyNow, _ := proxyG["now"].(string)
+	pAll := stringSlice(proxyG["all"])
+	expectedTarget := expectedChain
+	if expectedTarget == "" {
+		expectedTarget = exitNode
+	}
+	isChain := expectedChain != "" && proxyNow == expectedChain
+	isOverride := expectedTarget != "" && proxyNow != "" && proxyNow != expectedTarget
+	bInfo := map[string]interface{}{
+		"group":       "PROXY",
+		"now":         proxyNow,
+		"options":     pAll,
+		"delay":       delays[proxyNow],
+		"chain_name":  expectedChain,
+		"is_chain":    isChain,
+		"is_override": isOverride,
+	}
+	if hB.OK && proxyNow == hB.Target {
+		bInfo["delay"] = hB.Delay
+	}
+	if chainAutoEntry && isChain {
+		bInfo["entry_now"] = bestNow
+	}
+	out["b"] = bInfo
 	return out
 }
 
@@ -2032,7 +2308,7 @@ func (s *Server) maybeAutoRecoverWithRunning(running bool) {
 	log.Printf("自愈完成，内核已按最新可达 IP 重启")
 }
 
-// checkHealth 同时测 A 口（最低延迟节点）与 B 口（链式）的当前延迟
+// checkHealth 通过真实 A/B 本地入口探测 TCP 连通性与 SOCKS5 UDP 能力
 func (s *Server) checkHealth() {
 	now := time.Now().Unix()
 	if s.eng == nil || !s.eng.Status().Running {
@@ -2043,52 +2319,97 @@ func (s *Server) checkHealth() {
 		return
 	}
 	s.cfg.Mu.Lock()
-	targetA, targetB := "", s.cfg.ExitNode
+	listenAddr := s.cfg.ListenAddr
+	portA := s.cfg.ListenPort
+	portBVal := portB(s.cfg)
+	authUser := s.cfg.AuthUser
+	authPass := s.cfg.AuthPass
+	exitNode := s.cfg.ExitNode
 	s.cfg.Mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+
+	targetA, targetB := "未知", "未知"
+	if exitNode != "" {
+		targetB = exitNode
+	}
+	ctx, cancel := contextWithTimeout(5 * time.Second)
 	if raw, err := s.eng.Proxies(ctx); err == nil {
 		if m, ok := raw["proxies"].(map[string]interface{}); ok {
-			get := func(g string) string {
+			getNow := func(g string) string {
 				if v, ok := m[g].(map[string]interface{}); ok {
-					now, _ := v["now"].(string)
-					return now
+					s, _ := v["now"].(string)
+					return s
 				}
 				return ""
 			}
-			if v := get("BEST"); v != "" {
+			aSel := getNow(engine.GroupAPort)
+			if aSel != "" && aSel != "BEST" {
+				targetA = aSel
+			} else if v := getNow("BEST"); v != "" {
 				targetA = v
 			}
-			if v := get("PROXY"); v != "" {
+			if v := getNow("PROXY"); v != "" {
 				targetB = v
 			}
 		}
+	} else {
+		targetA, targetB = "未知", "未知"
 	}
 	cancel()
 
-	test := func(target string) HealthResult {
+	probeURL := s.healthProbeURL
+	if probeURL == "" {
+		probeURL = engine.SpeedTestURL
+	}
+	probePort := func(port int, target string) HealthResult {
 		h := HealthResult{Target: target, CheckedAt: time.Now().Unix()}
-		if target == "" {
-			h.Err = "未选到节点"
-			return h
-		}
-		var lastErr error
-		// 单次失败可能只是节点瞬时抖动，重试一次再判定，避免误报
+		var tcpErr error
+		var tcpDelay int
 		for attempt := 0; attempt < 2; attempt++ {
-			cctx, ccancel := context.WithTimeout(context.Background(), 10*time.Second)
-			d, err := s.eng.Delay(cctx, target, engine.SpeedTestURL)
+			cctx, ccancel := contextWithTimeout(8 * time.Second)
+			d, err := engine.ProbeIngressTCP(cctx, listenAddr, port, authUser, authPass, probeURL)
 			ccancel()
 			if err == nil {
-				h.OK = true
-				h.Delay = d
-				return h
+				tcpDelay = d
+				tcpErr = nil
+				break
 			}
-			lastErr = err
-			time.Sleep(700 * time.Millisecond)
+			tcpErr = err
+			if attempt == 0 {
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
-		h.Err = describeDelayErr(lastErr)
+		h.TCP = (tcpErr == nil)
+		h.OK = (tcpErr == nil)
+		if tcpErr == nil {
+			h.Delay = tcpDelay
+		} else {
+			h.Err = describeDelayErr(tcpErr)
+		}
+
+		uctx, ucancel := contextWithTimeout(3 * time.Second)
+		udpStatus, udpErr := engine.ProbeIngressSOCKS5UDP(uctx, listenAddr, port, authUser, authPass, "1.1.1.1:53")
+		ucancel()
+		h.UDPStatus = udpStatus
+		h.UDP = (udpStatus == "ok")
+		if udpErr != nil {
+			h.UDPErr = udpErr.Error()
+		}
 		return h
 	}
-	ha, hb := test(targetA), test(targetB)
+
+	var ha, hb HealthResult
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ha = probePort(portA, targetA)
+	}()
+	go func() {
+		defer wg.Done()
+		hb = probePort(portBVal, targetB)
+	}()
+	wg.Wait()
+
 	s.mu.Lock()
 	s.healthA, s.healthB = ha, hb
 	s.mu.Unlock()
@@ -2114,6 +2435,10 @@ func describeDelayErr(err error) string {
 // HealthResult 是出口健康检查结果
 type HealthResult struct {
 	OK        bool   `json:"ok"`
+	TCP       bool   `json:"tcp"`
+	UDP       bool   `json:"udp"`
+	UDPStatus string `json:"udp_status"`
+	UDPErr    string `json:"udp_err,omitempty"`
 	Target    string `json:"target"`
 	Delay     int    `json:"delay"`
 	Err       string `json:"error,omitempty"`

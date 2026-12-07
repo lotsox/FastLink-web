@@ -1,13 +1,22 @@
 package webui
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -939,5 +948,648 @@ func TestStaleSubSeqDoesNotOverwriteNewerNodesOrSubURL(t *testing.T) {
 	}
 	if len(gotNodes) != 1 || gotNodes[0].Name != "newer-node" {
 		t.Fatalf("stale subSeq overwrote Nodes: got %+v", gotNodes)
+	}
+}
+
+type mockProxyGroup struct {
+	Now string
+	All []string
+}
+
+type mockController struct {
+	srv         *httptest.Server
+	mu          sync.Mutex
+	groups      map[string]*mockProxyGroup
+	selectCalls []string
+	deleteCalls []string
+}
+
+func newMockController(t *testing.T, groups map[string]*mockProxyGroup) *mockController {
+	t.Helper()
+	mc := &mockController{groups: groups}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"mock"}`))
+	})
+	mux.HandleFunc("GET /proxies", func(w http.ResponseWriter, r *http.Request) {
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		proxies := make(map[string]interface{}, len(mc.groups))
+		for k, g := range mc.groups {
+			proxies[k] = map[string]interface{}{
+				"now": g.Now,
+				"all": append([]string(nil), g.All...),
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"proxies": proxies})
+	})
+	mux.HandleFunc("PUT /proxies/{group}", func(w http.ResponseWriter, r *http.Request) {
+		grp := r.PathValue("group")
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		g, ok := mc.groups[grp]
+		if !ok {
+			http.Error(w, "group not found", http.StatusNotFound)
+			return
+		}
+		g.Now = body.Name
+		mc.selectCalls = append(mc.selectCalls, grp+"="+body.Name)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /proxies/{group}", func(w http.ResponseWriter, r *http.Request) {
+		grp := r.PathValue("group")
+		mc.mu.Lock()
+		mc.deleteCalls = append(mc.deleteCalls, grp)
+		mc.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mc.srv = httptest.NewServer(mux)
+	t.Cleanup(mc.srv.Close)
+	return mc
+}
+
+func (mc *mockController) apiAddr() string {
+	return strings.TrimPrefix(mc.srv.URL, "http://")
+}
+
+func adoptMockEngine(t *testing.T, apiAddr string) *engine.Engine {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "core"), 0o755); err != nil {
+		t.Fatalf("mkdir core: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "core", "core.pid"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		t.Fatalf("write pid: %v", err)
+	}
+	eng := engine.New(apiAddr, "")
+	eng.SetDataDir(dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if !eng.TryAdopt(ctx) {
+		t.Fatal("expected TryAdopt to succeed against mock controller")
+	}
+	return eng
+}
+
+func TestHandleSelectAndRouteInfo(t *testing.T) {
+	t.Run("a-port select, BEST reset, b-port select, conflict 400, and routeInfo", func(t *testing.T) {
+		mc := newMockController(t, map[string]*mockProxyGroup{
+			engine.GroupAPort: {Now: "BEST", All: []string{"BEST", "hk-1", "jp-1"}},
+			"BEST":            {Now: "hk-1", All: []string{"hk-1", "jp-1"}},
+			"PROXY":           {Now: "CHAIN 自动最快 → exit-1", All: []string{"CHAIN 自动最快 → exit-1", "hk-1", "exit-1"}},
+		})
+		s := newExportTestServer(t, func(c *store.Config) {
+			c.APIAddr = mc.apiAddr()
+			c.ExitNode = "exit-1"
+			c.ChainAutoEntry = true
+			c.Nodes = []store.Node{
+				{Name: "hk-1", Type: "ss", Server: "1.1.1.1", Port: 443},
+				{Name: "jp-1", Type: "ss", Server: "2.2.2.2", Port: 443},
+				{Name: "exit-1", Type: "socks5", Server: "3.3.3.3", Port: 1080},
+			}
+		})
+		s.eng = adoptMockEngine(t, mc.apiAddr())
+		h := s.Handler()
+
+		// Initial routeInfo: A auto (BEST -> hk-1), B chain with auto entry_now
+		routes := s.routeInfo(map[string]int{"hk-1": 35, "jp-1": 80}, HealthResult{}, HealthResult{})
+		aMap := routes["a"].(map[string]interface{})
+		if aMap["mode"] != "auto" || aMap["selected"] != "BEST" || aMap["now"] != "hk-1" {
+			t.Fatalf("unexpected initial A route: %+v", aMap)
+		}
+		bMap := routes["b"].(map[string]interface{})
+		if bMap["is_chain"] != true || bMap["is_override"] != false || bMap["entry_now"] != "hk-1" {
+			t.Fatalf("unexpected initial B route: %+v", bMap)
+		}
+
+		// Conflict 400: port=a with group=PROXY
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"a","group":"PROXY","name":"jp-1"}`))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on port/group conflict, got %d body=%s", rec.Code, rec.Body.String())
+		}
+
+		// Conflict 400: port=b with group=BEST
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"b","group":"BEST","name":"jp-1"}`))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on port=b/group=BEST conflict, got %d body=%s", rec.Code, rec.Body.String())
+		}
+
+		// A-port rejects http/socks5 exit node not in A_PORT.all
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"a","name":"exit-1"}`))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on A-port non-candidate node, got %d body=%s", rec.Code, rec.Body.String())
+		}
+
+		// A-port manual select jp-1
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"a","name":"jp-1"}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 selecting A-port jp-1, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		var selResp map[string]interface{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &selResp); err != nil {
+			t.Fatalf("decode select resp: %v", err)
+		}
+		aOut := selResp["routes"].(map[string]interface{})["a"].(map[string]interface{})
+		if aOut["mode"] != "manual" || aOut["selected"] != "jp-1" || aOut["now"] != "jp-1" {
+			t.Fatalf("expected manual jp-1 on A-port, got %+v", aOut)
+		}
+
+		// A-port reset to BEST via empty name
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"a","name":""}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 resetting A-port to BEST, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &selResp); err != nil {
+			t.Fatalf("decode reset resp: %v", err)
+		}
+		aOut = selResp["routes"].(map[string]interface{})["a"].(map[string]interface{})
+		if aOut["mode"] != "auto" || aOut["selected"] != "BEST" || aOut["now"] != "hk-1" {
+			t.Fatalf("expected auto BEST->hk-1 after reset, got %+v", aOut)
+		}
+
+		// B-port manual override to hk-1 -> is_chain=false, is_override=true, entry_now omitted
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"b","name":"hk-1"}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 selecting B-port hk-1, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &selResp); err != nil {
+			t.Fatalf("decode B select resp: %v", err)
+		}
+		bOut := selResp["routes"].(map[string]interface{})["b"].(map[string]interface{})
+		if bOut["now"] != "hk-1" || bOut["is_chain"] != false || bOut["is_override"] != true {
+			t.Fatalf("expected B-port override state, got %+v", bOut)
+		}
+		if _, hasEntryNow := bOut["entry_now"]; hasEntryNow {
+			t.Fatalf("expected entry_now omitted when B-port is overridden, got %+v", bOut)
+		}
+	})
+
+	t.Run("legacy core without A_PORT returns 409 and legacy_a routeInfo", func(t *testing.T) {
+		mc := newMockController(t, map[string]*mockProxyGroup{
+			"BEST":  {Now: "hk-1", All: []string{"hk-1"}},
+			"PROXY": {Now: "hk-1", All: []string{"hk-1"}},
+		})
+		s := newExportTestServer(t, func(c *store.Config) {
+			c.APIAddr = mc.apiAddr()
+		})
+		s.eng = adoptMockEngine(t, mc.apiAddr())
+		h := s.Handler()
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"a","name":"hk-1"}`))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 for legacy core without A_PORT, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "旧版配置") {
+			t.Fatalf("expected legacy warning message, got %s", rec.Body.String())
+		}
+
+		routes := s.routeInfo(map[string]int{"hk-1": 22}, HealthResult{}, HealthResult{})
+		aMap := routes["a"].(map[string]interface{})
+		if aMap["legacy_a"] != true || aMap["mode"] != "auto" || aMap["now"] != "hk-1" {
+			t.Fatalf("unexpected legacy A routeInfo: %+v", aMap)
+		}
+	})
+}
+
+func TestHelperMockCore(t *testing.T) {
+	if os.Getenv("FLAPP_MOCK_CORE") != "1" {
+		return
+	}
+	var cfgPath string
+	for i := 1; i < len(os.Args)-1; i++ {
+		if os.Args[i] == "-f" {
+			cfgPath = os.Args[i+1]
+			break
+		}
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		os.Exit(2)
+	}
+	var doc struct {
+		ExternalController string `yaml:"external-controller"`
+		Listeners          []struct {
+			Name string `yaml:"name"`
+			Port int    `yaml:"port"`
+		} `yaml:"listeners"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		os.Exit(3)
+	}
+	statePath := filepath.Join(filepath.Dir(cfgPath), "mock_state.json")
+	var mu sync.Mutex
+	state := map[string]string{
+		"PROXY":           "manual-override",
+		engine.GroupAPort: "BEST",
+		"BEST":            "n1",
+	}
+	if b, err := os.ReadFile(statePath); err == nil {
+		_ = json.Unmarshal(b, &state)
+	}
+	saveState := func() {
+		b, _ := json.Marshal(state)
+		_ = os.WriteFile(statePath, b, 0o644)
+	}
+	saveState()
+
+	for _, l := range doc.Listeners {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", l.Port))
+		if err != nil {
+			os.Exit(4)
+		}
+		go func(listener net.Listener) {
+			for {
+				c, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}(ln)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"mock"}`))
+	})
+	mux.HandleFunc("GET /proxies", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		proxies := map[string]interface{}{
+			"PROXY":           map[string]interface{}{"now": state["PROXY"], "all": []string{"n1", "n2"}},
+			engine.GroupAPort: map[string]interface{}{"now": state[engine.GroupAPort], "all": []string{"BEST", "n1", "n2"}},
+			"BEST":            map[string]interface{}{"now": state["BEST"], "all": []string{"n1", "n2"}},
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"proxies": proxies})
+	})
+	mux.HandleFunc("PUT /proxies/{group}", func(w http.ResponseWriter, r *http.Request) {
+		grp := r.PathValue("group")
+		var body struct {
+			Name string `json:"name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		state[grp] = body.Name
+		saveState()
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /proxies/{group}", func(w http.ResponseWriter, r *http.Request) {
+		grp := r.PathValue("group")
+		mu.Lock()
+		if grp == "BEST" {
+			delete(state, "BEST_FIXED")
+		}
+		saveState()
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	apiLn, err := net.Listen("tcp", doc.ExternalController)
+	if err != nil {
+		os.Exit(5)
+	}
+	srv := &http.Server{Handler: mux}
+	_ = srv.Serve(apiLn)
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("freeTCPPort: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestHandleChainCalibratesPROXYAndNormalRestartPreservesOverride(t *testing.T) {
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmpDir := t.TempDir()
+	coreScript := filepath.Join(tmpDir, "mihomo")
+	script := fmt.Sprintf("#!/bin/sh\nexec env FLAPP_MOCK_CORE=1 %q -test.run=^TestHelperMockCore$ -- \"$@\"\n", binPath)
+	if err := os.WriteFile(coreScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock core script: %v", err)
+	}
+
+	portA := freeTCPPort(t)
+	portB := freeTCPPort(t)
+	apiAddr := fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t))
+
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.ListenAddr = "127.0.0.1"
+		c.ListenPort = portA
+		c.ListenPortB = portB
+		c.APIAddr = apiAddr
+		c.CorePath = coreScript
+		c.Nodes = []store.Node{
+			{Name: "n1", Type: "ss", Server: "127.0.0.1", Port: 443, Raw: map[string]interface{}{"name": "n1", "type": "ss", "server": "127.0.0.1", "port": 443}},
+			{Name: "n2", Type: "ss", Server: "127.0.0.1", Port: 444, Raw: map[string]interface{}{"name": "n2", "type": "ss", "server": "127.0.0.1", "port": 444}},
+		}
+	})
+	eng := engine.New(apiAddr, "")
+	eng.SetDataDir(tmpDir)
+	eng.SetCorePath(coreScript)
+	s.eng = eng
+	s.setWantRunning(true)
+	t.Cleanup(func() { _ = eng.Stop() })
+
+	// Start core initially; mock_state starts with PROXY="manual-override"
+	s.restartMu.Lock()
+	err = s.buildAndStartLocked()
+	s.restartMu.Unlock()
+	if err != nil {
+		t.Fatalf("initial start failed: %v", err)
+	}
+
+	// 1. handleChain switches to n1 -> n2; PROXY must be calibrated to new chain name
+	h := s.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/chain", `{"entries":["n1"],"exit":"n2"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handleChain failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var chainResp struct {
+		OK    bool   `json:"ok"`
+		Chain string `json:"chain"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &chainResp); err != nil {
+		t.Fatalf("decode chainResp: %v", err)
+	}
+	if !chainResp.OK || chainResp.Chain == "" {
+		t.Fatalf("expected non-empty chain name, got %+v", chainResp)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	raw, err := eng.Proxies(ctx)
+	cancel()
+	if err != nil {
+		t.Fatalf("Proxies after handleChain: %v", err)
+	}
+	proxyNow := raw["proxies"].(map[string]interface{})["PROXY"].(map[string]interface{})["now"]
+	if proxyNow != chainResp.Chain {
+		t.Fatalf("expected PROXY calibrated to %q, got %v", chainResp.Chain, proxyNow)
+	}
+
+	// 2. User manually overrides B-port to "n1"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/node/select", `{"port":"b","name":"n1"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manual B-port select failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Normal restart must preserve manual B-port override "n1"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(s, http.MethodPost, "/api/engine?action=restart", ``))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("normal restart failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	raw2, err := eng.Proxies(ctx2)
+	cancel2()
+	if err != nil {
+		t.Fatalf("Proxies after normal restart: %v", err)
+	}
+	proxyNow2 := raw2["proxies"].(map[string]interface{})["PROXY"].(map[string]interface{})["now"]
+	if proxyNow2 != "n1" {
+		t.Fatalf("expected normal restart to preserve manual B-port override \"n1\", got %v", proxyNow2)
+	}
+}
+
+type mockIngressServer struct {
+	ln      net.Listener
+	port    int
+	mu      sync.Mutex
+	tcpOK   bool
+	udpMode string // "ok", "tcp_only", "timeout"
+}
+
+func startMockIngress(t *testing.T, tcpOK bool, udpMode string) *mockIngressServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock ingress: %v", err)
+	}
+	m := &mockIngressServer{
+		ln:      ln,
+		port:    ln.Addr().(*net.TCPAddr).Port,
+		tcpOK:   tcpOK,
+		udpMode: udpMode,
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go m.handleConn(c)
+		}
+	}()
+	return m
+}
+
+func (m *mockIngressServer) handleConn(c net.Conn) {
+	defer c.Close()
+	br := bufio.NewReader(c)
+	first, err := br.Peek(1)
+	if err != nil || len(first) == 0 {
+		return
+	}
+	if first[0] == 0x05 {
+		m.handleSOCKS5(c, br)
+		return
+	}
+	// HTTP proxy request
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil || line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	m.mu.Lock()
+	ok := m.tcpOK
+	m.mu.Unlock()
+	if ok {
+		_, _ = c.Write([]byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	} else {
+		_, _ = c.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}
+}
+
+func (m *mockIngressServer) handleSOCKS5(c net.Conn, br *bufio.Reader) {
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(br, hdr); err != nil {
+		return
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return
+	}
+	// Support user/pass (0x02) if offered, else no-auth (0x00)
+	hasUserPass := false
+	for _, mt := range methods {
+		if mt == 0x02 {
+			hasUserPass = true
+		}
+	}
+	if hasUserPass {
+		_, _ = c.Write([]byte{0x05, 0x02})
+		ah := make([]byte, 2)
+		if _, err := io.ReadFull(br, ah); err != nil {
+			return
+		}
+		u := make([]byte, int(ah[1]))
+		if _, err := io.ReadFull(br, u); err != nil {
+			return
+		}
+		plen := make([]byte, 1)
+		if _, err := io.ReadFull(br, plen); err != nil {
+			return
+		}
+		p := make([]byte, int(plen[0]))
+		if _, err := io.ReadFull(br, p); err != nil {
+			return
+		}
+		_, _ = c.Write([]byte{0x01, 0x00})
+	} else {
+		_, _ = c.Write([]byte{0x05, 0x00})
+	}
+
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(br, req); err != nil {
+		return
+	}
+	switch req[3] {
+	case 0x01:
+		_, _ = io.ReadFull(br, make([]byte, 6))
+	case 0x03:
+		l := make([]byte, 1)
+		_, _ = io.ReadFull(br, l)
+		_, _ = io.ReadFull(br, make([]byte, int(l[0])+2))
+	case 0x04:
+		_, _ = io.ReadFull(br, make([]byte, 18))
+	}
+
+	m.mu.Lock()
+	mode := m.udpMode
+	m.mu.Unlock()
+	if mode == "tcp_only" || req[1] != 0x03 {
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	udpLn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer udpLn.Close()
+	uAddr := udpLn.LocalAddr().(*net.UDPAddr)
+	reply := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}
+	binary.BigEndian.PutUint16(reply[8:10], uint16(uAddr.Port))
+	_, _ = c.Write(reply)
+
+	_ = udpLn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 2048)
+	n, peer, err := udpLn.ReadFrom(buf)
+	if err != nil || n < 12 {
+		return
+	}
+	if mode == "timeout" {
+		return
+	}
+	// Echo minimal SOCKS5 UDP DNS response with matching txID
+	// Find header length (assume IPv4 ATYP=1 -> 10 bytes)
+	hdrLen := 10
+	if n <= hdrLen+2 {
+		return
+	}
+	txID := buf[hdrLen : hdrLen+2]
+	dnsResp := make([]byte, 12)
+	copy(dnsResp[0:2], txID)
+	dnsResp[2] = 0x81
+	dnsResp[3] = 0x80
+	var pkt bytes.Buffer
+	pkt.Write(buf[:hdrLen])
+	pkt.Write(dnsResp)
+	_, _ = udpLn.WriteTo(pkt.Bytes(), peer)
+}
+
+func TestCheckHealthRealIngressUDPOnlyFailureKeepsOKAndZeroFailStreak(t *testing.T) {
+	ingA := startMockIngress(t, true, "ok")
+	ingB := startMockIngress(t, true, "tcp_only")
+	mc := newMockController(t, map[string]*mockProxyGroup{
+		engine.GroupAPort: {Now: "BEST", All: []string{"BEST", "hk-1"}},
+		"BEST":            {Now: "hk-1", All: []string{"hk-1"}},
+		"PROXY":           {Now: "exit-1", All: []string{"exit-1"}},
+	})
+
+	s := newExportTestServer(t, func(c *store.Config) {
+		c.ListenAddr = "127.0.0.1"
+		c.ListenPort = ingA.port
+		c.ListenPortB = ingB.port
+		c.APIAddr = mc.apiAddr()
+		c.ExitNode = "exit-1"
+	})
+	s.eng = adoptMockEngine(t, mc.apiAddr())
+	s.healthProbeURL = "http://mock-target.local/generate_204"
+	s.setWantRunning(true)
+	s.mu.Lock()
+	s.lastRecover = time.Now()
+	s.mu.Unlock()
+
+	s.checkHealth()
+	hA, hB := s.healthState()
+	if !hA.OK || !hA.TCP || !hA.UDP || hA.UDPStatus != "ok" {
+		t.Fatalf("expected A-port TCP+UDP ok, got %+v", hA)
+	}
+	if !hB.OK || !hB.TCP || hB.UDP || hB.UDPStatus != "tcp_only" {
+		t.Fatalf("expected B-port OK=true TCP=true UDP=false udp_status=tcp_only, got %+v", hB)
+	}
+
+	// UDP-only failure must keep failStreak == 0
+	s.maybeAutoRecoverWithRunning(true)
+	s.mu.Lock()
+	streak := s.failStreak
+	s.mu.Unlock()
+	if streak != 0 {
+		t.Fatalf("expected failStreak=0 on UDP-only failure, got %d", streak)
+	}
+
+	// Now break B-port TCP -> OK becomes false and failStreak increments
+	ingB.mu.Lock()
+	ingB.tcpOK = false
+	ingB.mu.Unlock()
+
+	s.checkHealth()
+	_, hB2 := s.healthState()
+	if hB2.OK || hB2.TCP {
+		t.Fatalf("expected B-port OK=false TCP=false when TCP fails, got %+v", hB2)
+	}
+	s.maybeAutoRecoverWithRunning(true)
+	s.mu.Lock()
+	streak2 := s.failStreak
+	s.mu.Unlock()
+	if streak2 != 1 {
+		t.Fatalf("expected failStreak=1 on B-port TCP failure, got %d", streak2)
 	}
 }
