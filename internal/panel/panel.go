@@ -21,6 +21,9 @@ import (
 // 请求地址为 https://redacted.example.com/api/v1/user/getSubscribe 等，
 // 另有 /v2/feed/access-token；备域 redacted.example.com）。
 var DefaultDomains = []string{
+	// 2026-12-15 从 7.5.1 客户端本地数据解出的当前订阅主机（/api/v1/client/subscribe），
+	// 此前三个 redacted/redacted 域名已不再解析，保留在后面仅作历史候选。
+	"https://redacted.example.com",
 	"https://redacted.example.com",
 	"https://redacted.example.com",
 	"https://redacted.example.com",

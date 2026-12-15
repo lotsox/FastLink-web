@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -532,16 +533,16 @@ func TestNodesClashExportPreservesRawFields(t *testing.T) {
 				Port:   443,
 				Custom: true,
 				Raw: map[string]interface{}{
-					"name":                       "anytls-custom",
-					"type":                       "anytls",
-					"server":                     "any.example.com",
-					"port":                       443,
-					"password":                   "pw",
-					"sni":                        "sni.example.com",
-					"alpn":                       []string{"h2", "http/1.1"},
-					"client-fingerprint":         "chrome",
+					"name":                        "anytls-custom",
+					"type":                        "anytls",
+					"server":                      "any.example.com",
+					"port":                        443,
+					"password":                    "pw",
+					"sni":                         "sni.example.com",
+					"alpn":                        []string{"h2", "http/1.1"},
+					"client-fingerprint":          "chrome",
 					"idle-session-check-interval": 30,
-					"dialer-proxy":               "should-be-stripped",
+					"dialer-proxy":                "should-be-stripped",
 				},
 			},
 			{
@@ -1279,6 +1280,9 @@ func freeTCPPort(t *testing.T) int {
 }
 
 func TestHandleChainCalibratesPROXYAndNormalRestartPreservesOverride(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("该用例用 #!/bin/sh 包装测试二进制充当内核，Windows 不支持 shebang，仅在 POSIX 平台运行")
+	}
 	binPath, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)

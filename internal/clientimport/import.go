@@ -142,52 +142,44 @@ func Load(dir string) (*Decoded, error) {
 		}
 	}
 
-	// 最新流量/到期信息在 flutter.config → profiles[0].subscriptionInfo（domain_user 里的字节数常是旧值）
-	if rawCfg, ok := prefs["flutter.config"].(string); ok {
-		var root struct {
-			Profiles []struct {
-				SubscriptionInfo struct {
-					Upload   int64 `json:"upload"`
-					Download int64 `json:"download"`
-					Total    int64 `json:"total"`
-					Expire   int64 `json:"expire"`
-				} `json:"subscriptionInfo"`
-			} `json:"profiles"`
+	// 最新流量/到期信息在 flutter.config → 当前 profile 的 subscriptionInfo
+	//（7.5.1 起可能有多个 profile，当前那个由 currentProfileId 指定；domain_user 里的字节数常是旧值）
+	rawCfg, _ := prefs["flutter.config"].(string)
+	root, hasProfiles := parseClientProfiles(rawCfg)
+	profIdx := 0
+	if hasProfiles {
+		ids := make([]string, 0, len(root.Profiles))
+		urls := make([]string, 0, len(root.Profiles))
+		for _, p := range root.Profiles {
+			ids = append(ids, p.ID)
+			urls = append(urls, p.URL)
 		}
-		if err := json.Unmarshal([]byte(rawCfg), &root); err == nil && len(root.Profiles) > 0 {
-			si := root.Profiles[0].SubscriptionInfo
-			if d.Account == nil {
-				d.Account = &ClientAccount{}
-			}
-			if si.Upload > 0 {
-				d.Account.Uploaded = si.Upload
-			}
-			if si.Download > 0 {
-				d.Account.Downloaded = si.Download
-			}
-			if si.Total > 0 {
-				d.Account.TransferLimit = si.Total
-			}
-			if si.Expire > 0 {
-				d.Account.ExpireAt = time.Unix(si.Expire, 0).Format("2006-01-02T15:04:05.000")
-			}
+		profIdx = pickProfileIndex(root.CurrentProfileID, ids, urls)
+		si := root.Profiles[profIdx].SubscriptionInfo
+		if d.Account == nil {
+			d.Account = &ClientAccount{}
+		}
+		if si.Upload > 0 {
+			d.Account.Uploaded = si.Upload
+		}
+		if si.Download > 0 {
+			d.Account.Downloaded = si.Download
+		}
+		if si.Total > 0 {
+			d.Account.TransferLimit = si.Total
+		}
+		if si.Expire > 0 {
+			d.Account.ExpireAt = time.Unix(si.Expire, 0).Format("2006-01-02T15:04:05.000")
 		}
 	}
 
-	// profiles[0].url：客户端实际用于“更新订阅”的地址，形如 "<方案前缀>:<base64 APEX 载荷>"
-	if key != nil {
-		if rawCfg, ok := prefs["flutter.config"].(string); ok {
-			var root struct {
-				Profiles []struct {
-					URL string `json:"url"`
-				} `json:"profiles"`
-			}
-			if err := json.Unmarshal([]byte(rawCfg), &root); err == nil && len(root.Profiles) > 0 && root.Profiles[0].URL != "" {
-				if pt, err := DecryptAPEX(key, root.Profiles[0].URL); err == nil {
-					d.ProfileURL = pt
-				} else {
-					d.Warnings = append(d.Warnings, "profiles[0].url 解密失败: "+err.Error())
-				}
+	// 当前 profile 的 url：客户端实际用于“更新订阅”的地址，形如 "<方案前缀>:<base64 APEX 载荷>"
+	if key != nil && hasProfiles {
+		if u := root.Profiles[profIdx].URL; u != "" {
+			if pt, err := DecryptAPEX(key, u); err == nil {
+				d.ProfileURL = pt
+			} else {
+				d.Warnings = append(d.Warnings, "profiles[current].url 解密失败: "+err.Error())
 			}
 		}
 	}

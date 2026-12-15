@@ -973,3 +973,55 @@ DELETE a -> 200，A 链接 404，B 仍可用      两个都撤销 -> 密钥清�
 | 安全 | 链接含代理口令，等同口令外泄；撤销会立刻断开所有已分发链接的下一次刷新 |
 | 备注名 | 只改新配置里的显示名；已分发的配置仍是旧名，但 token 不变、仍可用 |
 | B 口语义 | B 口是链式（可能是「自动最快 → 自建落地」），链一改，B 链接的效果跟着变 |
+
+## 27. Fastlink 7.5.1 复核与节点恢复（2026-12-15）
+
+### 27.1 结论先行
+
+“订阅节点变了”= **机场又轮换了一次节点域名**，节点凭据与 SNI 没变。
+证据见 `分析/说明.md` §7（构建身份、逐字段 diff、未解的 DNS 现象）。
+
+### 27.2 观察到的变化（与网关相关）
+
+| 项 | 旧（11-18 取证） | 新（7.5.1） | 影响 |
+|---|---|---|---|
+| 节点 `server` | `axals-45wo783752.z68ipgqaxq7.…` | `axbtapp-4fe9jai3g.31s6txdtzf.…` | 网关里固定 IP 全部失效，必须换 |
+| 节点名/端口/SNI/口令 | 72 个 anytls | 同名节点完全一致，端口集微调 | 无需重配链式 |
+| 订阅主机 | `redacted.example.com` 等 | `redacted.example.com` | 已加入 `panel.DefaultDomains` 首位 |
+| 客户端 profile | 1 个 | 2 个，当前为第 2 个 | `-import-client` 原先读 `profiles[0]` 会取空 → 已修 |
+| 内核配置 | 磁盘配置 | `-f -`（stdin） | 运行时只能从内存导出节点 |
+
+### 27.3 代码改动
+
+1. `internal/clientimport/profile.go`（新增）：按 `currentProfileId` 选当前 profile，
+   否则取第一个 `url` 非空的；`parseClientProfiles` 统一解析。
+   `import.go` 的流量与 `profile_url` 都改用它（原来硬编码 `profiles[0]`）。
+   配 6 个单元测试（多 profile/单 profile/未知 id/空与非法 JSON）。
+2. `internal/panel/panel.go`：`DefaultDomains` 首位加入 `https://redacted.example.com`。
+3. `internal/webui/clash_export_test.go`：`TestHandleChainCalibratesPROXY…` 用 `#!/bin/sh`
+   包装测试二进制充当内核，Windows 不支持 shebang → 加 `runtime.GOOS == "windows"` 时 `t.Skip`。
+   该失败**在我改动之前就存在**（已在未修改的 HEAD 上复现），不是本次引入。
+
+### 27.4 节点恢复与验证
+
+```
+config.json  nodes=73（72 新 + clean）  host_pins=9 个可用边缘
+测速         ok=72/73   best=新加坡-04 71ms
+A 口 7890    -> SG（最低延迟节点）
+B 口 7891    -> US（CHAIN 自动最快 → clean）
+go test ./... 全绿（clientimport / engine / panel / subparse / webui）
+```
+
+### 27.5 明确的未知项
+
+- **客户端如何解析这个 NXDOMAIN 的节点域名**：公共 DNS 全部无记录，但客户端能出网。
+  未定位其解析途径（已排除 hosts、nameserver-policy、公共 DNS）。因此采取“采集实际连到的 IP + pin”的做法，而不是假设 DNS 可用。
+- **`app.so` 是否改了业务逻辑**：没有旧版 `app.so` 基线，未做二进制 diff，仅从行为与数据层取证。
+- **订阅链接是否一次性**：未重放验证（避免烧掉客户端正在用的 token）。
+- **`ApexCore` 进程内存**：非提权无法读取，节点是从 GUI 进程内存导出的；两者可能存在版本差（当前未见差异）。
+
+### 27.6 部署状态
+
+VPS 当前运行的仍是 2026-11-26 的构建（`/opt/flapp/bin/flapp-web`，7,069,848 B）。
+仓库 HEAD `1e34603` 含 4 个尚未部署的提交（WebUI 重构、自定义节点 CRUD、A/B 独立切换等），
+本次只改了导入器与域名默认值，**未重新部署**——是否上线这批提交需单独决定与验证。

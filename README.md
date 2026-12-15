@@ -17,6 +17,7 @@
 | 域名获取 | 远程配置 `*/remote-config.json`（XOR+Base64），内含面板域名池；实测 `redacted.example.com`、`redacted.example.com`、`redacted.example.com` | `app.so` 字符串 + 运行客户端后的 DNS 缓存 |
 | 本地数据 | `%APPDATA%\com.flapp.clients.apex\Fastlink-极速版\`：`shared_preferences.json`（账号/订阅/流量）、`proxy_chain.json`（链式代理，`APEX\x02` 加密）、`flutter_secure_storage.dat` | 逐文件解析 |
 | 加密格式 | `APEX` + `0x02` + nonce(12) + **AES-GCM**；主密钥由 DPAPI 保护，可完整解密（见 §6） | 已实现并解出真实订阅地址/节点/链式 |
+| **7.5.1 复核（2026-12-15）** | FileVersion `7.5.1+1796476839`；新增组件清单 `apex-windows-components.json`（core/helper/wintun 的 size+sha256）与 `ApexHelperService.exe`；内核改为 `-f -`（配置走 stdin，磁盘无运行时配置）；节点仍是 72 个 `anytls`，**只有 `server` 域名轮换**，SNI 与口令未变；面板/订阅域名换成 `redacted.example.com` | 安装目录清单、`-import-client` 解密结果、内存导出逐字段 diff（`分析/说明.md` §7） |
 | 链式代理 | 客户端有独立「链式代理」页（`proxy_chain_page.dart`、`chainExitInProvider`、`chainMissingEntry`），语义是 **入口线路 → 出口线路**，由 mihomo 的 `dialer-proxy` 逐级串联实现 | `app.so` 字符串、`proxy_chain.json` |
 
 一句话：**它就是一个 XBoard 机场客户端 = 登录面板 → 拉 Clash 订阅 → 交给 mihomo 跑**。所以完全可以在 VPS 上用同名协议重造，并且把 mihomo 的对外入口做成带账号密码的 HTTP/SOCKS5 代理。
