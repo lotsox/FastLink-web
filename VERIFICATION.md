@@ -1027,3 +1027,57 @@ go test ./... 全绿（clientimport / engine / panel / subparse / webui）
 VPS 当前运行的仍是 2026-11-26 的构建（`/opt/flapp/bin/flapp-web`，7,069,848 B）。
 仓库 HEAD `1e34603` 含 4 个尚未部署的提交（WebUI 重构、自定义节点 CRUD、A/B 独立切换等），
 本次只改了导入器与域名默认值，**未重新部署**——是否上线这批提交需单独决定与验证。
+
+## 28. 节点后端池自动发现（2026-12-16 22:25）
+
+### 28.1 问题
+
+12-16 晚 3.89 再次全挂：`A/B 自愈` 跑完仍找不到活 IP ——
+机场节点域名 `dmfjqkw-…llguanglisf.com` 的 CNAME 指向 `abappls-a02.llguanglisf.com`，
+该名 NXDOMAIN；DNS 只给出一个不可达 IP；旧 pins 9 个全超时。
+活 IP 只在官方客户端的连接里出现过。
+
+### 28.2 发现：后端池是「兄弟名」
+
+DoH（alidns / doh.pub）查节点域名的 A 记录，即使 Status=3，Answer 里仍带 CNAME：
+
+```
+axbtapp-4fe9jai3g.31s6txdtzf.llguanglisf.com  CNAME  abappls-a02.llguanglisf.com  (NXDOMAIN)
+```
+
+把 CNAME 目标的数字后缀枚举一遍（同前缀 a01..a15）逐个解析：
+
+| 名字 | 结果 | IP 14101 探测 |
+|---|---|---|
+| abappls-a01 | A 记录 | OK |
+| abappls-a02 | NXDOMAIN | — |
+| abappls-a03 … a06 | A 记录 | 全部 OK（14101/14121/14170/14198 都通） |
+| a07..a15 | NXDOMAIN | — |
+
+即 **a02 死了，a01/a03-a06 还活着**，且都是同一节点后端（端口一致）。
+所以 web 端自己就能找到活边缘，不需要客户端喂 IP。
+
+### 28.3 实现（`internal/engine/backend.go` 新增）
+
+- `queryDOH`：JSON DoH（223.5.5.5 / dns.alidns.com / doh.pub 依次尝试），解析 A(1) 与 CNAME(5)；
+- `backendSiblings`：CNAME 目标形如 `<prefix><digits><.zone>` → 枚举 1..15 同宽兄弟名；
+- `discoverBackendIPs`：节点域名正常解析拿不到 A 时，问 DoH 拿 CNAME → 枚举兄弟 → 并发解析每个兄弟的 A；
+- `nodehosts.go` 候选收集阶段为每个节点域名额外起一个 DoH 发现协程（12s 上限，与系统/公共 DNS 并发）；
+- 新增 5 个单测（httptest 模拟 CNAME/A、兄弟枚举与「有 A 就不枚举」）。
+
+### 28.4 实测（3.89，Kali）
+
+部署新二进制（备份 `flapp-web.bak-rea-20261216-222314`）后：
+
+1. **清空 `host_pins` + `host_cache`**，重启服务 → 自动发现 7 个可达 IP 写入 `hosts:`；
+   7890 → 301、7891 → 301；`host_cache` 自动记录 7 个；
+2. **仅留 cache 再重启** → 再次发现（含新出现的 IP），`hosts:` 9 个，7890/7891 正常；
+3. 外部（本机经 7890）出口 `loc=US`；7891 同。
+
+### 28.5 边界
+
+- 只在**机场后端名遵循 `<前缀><数字>` 兄弟命名**时有效（本次 `abappls-aNN` 符合）；
+  若机场后端池改成毫无规律的名字，仍需外部喂 IP 或订阅刷新；
+- DoH 发现走了 3 个国内 DoH 端点（223.5.5.5 / alidns / doh.pub），若这些也不通则无效；
+- 发现成功后把可用 IP 写入 `host_cache`（自愈下次仍会重新探测）；
+- 自愈触发条件未变（A/B 连续 2 轮失败、20 分钟冷却）。
