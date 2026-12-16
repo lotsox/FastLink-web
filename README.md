@@ -14,10 +14,10 @@
 | 代理内核 | **mihomo**（Clash.Meta）。`ApexCore.exe` 61.2 MB ≈ 官方 mihomo 61.1 MB，`strings` 含 Go 运行时与 `Meta*` 符号，进程以 `-d <dir> -f <config>` 拉起 | `ApexCore.exe`、`data/app.so` 中 `package:apex_client/core/mihomo/*`、`desktop_mihomo_process.dart` |
 | 订阅接口 | `{domain}/api/v1/client/subscribe?token=...`（UA 按 mihomo/Clash 协商，返回 Clash YAML） | `app.so` 字符串 |
 | 面板登录 | `POST {domain}/api/v1/passport/auth/login`（email + password） | `boardsdk` 路径串 |
-| 域名获取 | 远程配置 `*/remote-config.json`（XOR+Base64），内含面板域名池；实测 `redacted.example.com`、`redacted.example.com`、`redacted.example.com` | `app.so` 字符串 + 运行客户端后的 DNS 缓存 |
+| 域名获取 | 远程配置 `*/remote-config.json`（XOR+Base64），内含面板域名池；实测域名已脱敏 | `app.so` 字符串 + 运行客户端后的 DNS 缓存 |
 | 本地数据 | `%APPDATA%\com.flapp.clients.apex\Fastlink-极速版\`：`shared_preferences.json`（账号/订阅/流量）、`proxy_chain.json`（链式代理，`APEX\x02` 加密）、`flutter_secure_storage.dat` | 逐文件解析 |
 | 加密格式 | `APEX` + `0x02` + nonce(12) + **AES-GCM**；主密钥由 DPAPI 保护，可完整解密（见 §6） | 已实现并解出真实订阅地址/节点/链式 |
-| **7.5.1 复核（2026-12-15）** | FileVersion `7.5.1+1796476839`；新增组件清单 `apex-windows-components.json`（core/helper/wintun 的 size+sha256）与 `ApexHelperService.exe`；内核改为 `-f -`（配置走 stdin，磁盘无运行时配置）；节点仍是 72 个 `anytls`，**只有 `server` 域名轮换**，SNI 与口令未变；面板/订阅域名换成 `redacted.example.com` | 安装目录清单、`-import-client` 解密结果、内存导出逐字段 diff（`分析/说明.md` §7） |
+| **7.5.1 复核（2026-12-15）** | FileVersion `7.5.1+1796476839`；新增组件清单 `apex-windows-components.json`（core/helper/wintun 的 size+sha256）与 `ApexHelperService.exe`；内核改为 `-f -`（配置走 stdin，磁盘无运行时配置）；节点仍是 72 个 `anytls`，**只有 `server` 域名轮换**，SNI 与口令未变；面板/订阅域名已轮换（具体域名已脱敏） | 安装目录清单、`-import-client` 解密结果、内存导出逐字段 diff（`分析/说明.md` §7） |
 | 链式代理 | 客户端有独立「链式代理」页（`proxy_chain_page.dart`、`chainExitInProvider`、`chainMissingEntry`），语义是 **入口线路 → 出口线路**，由 mihomo 的 `dialer-proxy` 逐级串联实现 | `app.so` 字符串、`proxy_chain.json` |
 
 一句话：**它就是一个 XBoard 机场客户端 = 登录面板 → 拉 Clash 订阅 → 交给 mihomo 跑**。所以完全可以在 VPS 上用同名协议重造，并且把 mihomo 的对外入口做成带账号密码的 HTTP/SOCKS5 代理。
@@ -89,7 +89,7 @@
 
 > 本机验证用的是"替身节点"（一个本地 socks5 跳点 + 一个真实境外出口），因为 Fastlink 面板域名与节点在本机网络下不可达（见 §6）。软件链路、鉴权、链式编排、内核管理都已实测通过；换成真实订阅后链路完全一致。
 >
-> **面板可达性实测（2026-11-18 01:40）**：`redacted.example.com` / `redacted.example.com` / `redacted.example.com` 在本机直连、经境外代理（US 出口）、以及 check-host 的 DE/FR/IN/US 节点全部超时，仅伊朗节点拿到一次 404。即**面板当前对外不可达**（与社区"FASTLINK 疑似跑路"的反馈时间线吻合），因此真实节点未能拉取。程序内的「面板诊断」接口 `/api/panel/diagnose` 可随时复测。
+> **面板可达性实测（2026-11-18 01:40）**：三个面板候选域名（已脱敏）在本机直连、经境外代理（US 出口）、以及 check-host 的 DE/FR/IN/US 节点全部超时，仅伊朗节点拿到一次 404。即**面板当前对外不可达**（与社区"FASTLINK 疑似跑路"的反馈时间线吻合），因此真实节点未能拉取。程序内的「面板诊断」接口 `/api/panel/diagnose` 可随时复测。
 
 ## 4. VPS 部署
 
@@ -127,7 +127,7 @@ gunzip -c /tmp/m.gz > /opt/flapp/data/core/mihomo && chmod +x /opt/flapp/data/co
 ## 5. 使用步骤
 
 1. 打开 `http://VPS_IP:8080`，用 `admin` + 管理密码登录。
-2. **概览** → 填面板地址（可留空自动试）、邮箱、密码 → 「登录并获取订阅」。
+2. **概览** → 填面板地址（必填，或先在 data/config.json 配置候选地址）、邮箱、密码 → 「登录并获取订阅」。
    若 VPS 直连面板不通，可在「拉取用上游代理」里填一个能出网的代理，例如 `socks5://127.0.0.1:7890`。
 3. **链式代理** → 勾选「入口自动选最低延迟节点」则第一跳跟随测速结果（推荐：自动 → clean）；不勾选则左栏按顺序多选入口节点。右栏选出口 → 「保存并应用」。
    - 只选出口 = 直连落地。
@@ -154,6 +154,16 @@ curl -x http://用户名:密码@VPS_IP:7890 https://ipinfo.io/json
 
 浏览器/系统代理：类型 HTTP 或 SOCKS5，地址 `VPS_IP`，端口 `7890`，填同样的用户名密码。
 
+> **面板接口配置（可选）**：源码不内置任何第三方面板域名、远程配置源或 XOR 密钥。需要自动发现或域名回退时，在 `data/config.json` 中配置（或仅在 Web 界面手填 `panel_base`）：
+>
+> | 字段 | 说明 |
+> |---|---|
+> | `panel_base` / `panel_extra_domains` | 手动指定的面板地址及额外候选地址列表 |
+> | `panel_config_sources` | 远程配置源 URL 列表（按客户端协议拉取域名池，可选） |
+> | `panel_xor_keys` | 远程配置为 XOR+Base64 时的候选密钥列表（可选） |
+>
+> 敏感端点只应放在本机 `data/`（不入库）。
+
 ## 6. 从原客户端导入（`-import-client`）
 
 客户端把敏感数据存在两处，均已被逆向并实现：
@@ -174,14 +184,14 @@ flapp-web.exe -import-client
 
 输出 JSON（账号、订阅地址、自建节点、链式选择），整段粘到 Web「概览 → 从本机客户端导入」即可。
 订阅地址里的 `api.example.com` 是客户端存的占位主机，本程序会自动替换成面板域名
-（面板地址 → 额外域名 → 内置域名逐个尝试），也可以手动改成你确认可达的面板域名。
+（面板地址 → 额外域名/配置的候选地址逐个尝试），也可以手动改成你确认可达的面板域名。
 
 ## 7. 面板拉不到订阅时怎么办
 
 > **两次更正后的结论（2026-11-18 21:20，从运行中客户端内存取证）**：
 > 面板 API 前缀就是 **`/api/v1`**，不是混淆路径。客户端实际拼出的请求是
-> `https://redacted.example.com/api/v1/user/getSubscribe`、
-> `/api/v1/client/subscribe?token=…`，另有 `/v2/feed/access-token`；备域 `redacted.example.com`。
+> `https://panel.example.com/api/v1/user/getSubscribe`、
+> `/api/v1/client/subscribe?token=…`，另有 `/v2/feed/access-token`；备域 `panel-b.example.com`。
 > 也就是此前「前缀未探明」的判断是错的：缺的从来不是路径，而是**面板服务本身可达**。
 >
 > 同一时段的实测：上列域名本机直连、经香港/台湾/日本/新加坡/美国/英国单节点、
@@ -191,7 +201,7 @@ flapp-web.exe -import-client
 
 面板域名会漂移，也可能只对部分网络放通。程序已内置**自愈拉取**：直连失败且内核在运行时，自动改走「经已选节点回环」（`socks5://用户名:密码@127.0.0.1:<监听端口>`）再试一次，返回里的 `via` 字段会标记 `direct` / `via-node`。
 
-「登录面板」旁边有 **自动发现域名**：按客户端同样的方式（`remote-config.json` + `?t=` 时间戳 + Dart UA + XOR/Base64 解码）拉取域名池，
+「登录面板」旁边有 **自动发现域名**：需先在 `data/config.json` 配置 `panel_config_sources`（可选 `panel_xor_keys`），按客户端同样的方式（`?t=` 时间戳 + Dart UA + XOR/Base64 解码）拉取域名池，
 拿到就填进「面板地址」。找不到说明配置源本身挂了——这时只能手填地址或粘贴订阅链接。
 
 三种兜底（按推荐顺序）：
@@ -235,7 +245,7 @@ VPS 只保存节点 YAML（自己导出的文件或手动导入；该文件含�
 
 **B. 面板自动刷新模式（需要能打通面板 API）**
 
-Web「概览 → 登录面板」里填：面板地址（内置默认 `redacted.example.com`）、邮箱、密码、API 前缀（默认 `/api/v1`，已实测确认）。
+Web「概览 → 登录面板」里填：面板地址（填写可达面板域名，或在 data/config.json 配置 panel_extra_domains）、邮箱、密码、API 前缀（默认 `/api/v1`，已实测确认）。
 程序会用邮箱+密码重新登录换新 JWT（3 天一次），再取订阅地址、拉取节点，全程不需要人工。
 注意：该机场面板服务当前从本机与所有已测出口均不可达（见 §7），此模式要等面板恢复后才能跑通；
 若面板下发的订阅地址带占位主机 `api.example.com`，程序会自动替换成登录时用的面板域名。
@@ -246,7 +256,7 @@ Web「概览 → 登录面板」里填：面板地址（内置默认 `redacted.e
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| 拉订阅 404 / 超时 | 面板域名池会漂移；先用原客户端联网一次，再从 `app.so` 或 DNS 缓存取新域名填进「面板地址」。本机实测 `redacted.example.com` 等域名被网络层拦截（多国探测：DE/FR/IN/US 超时，仅伊朗边缘 404）。VPS 若在机房网络中通常可达 |
+| 拉订阅 404 / 超时 | 面板域名可能漂移；先用原客户端联网一次，再从 `app.so` 或 DNS 缓存取新域名填进「面板地址」。若域名被网络层拦截（多国探测：DE/FR/IN/US 超时，仅个别边缘 404），可换网络或更新候选域名；VPS 在机房网络中通常可达 |
 | 面板整体不可达 | 打开 `/api/panel/diagnose`（需登录）或用 `curl -b cookie http://127.0.0.1:8080/api/panel/diagnose` 逐个排查；仍全灭说明机场服务端已下线，只能换机场或等其恢复 |
 | 内核启动慢 ~30s | 仅 Windows 本机现象：`allow-lan: true` 绑定 `0.0.0.0` 时被防火墙策略拖住；Linux 上瞬时。程序已做就绪探测，不影响判断 |
 | 链式不生效 | 入口节点必须能被**当前机器直连**（它是链路第一跳）；若入口在境内不可直连，换一个入口 |

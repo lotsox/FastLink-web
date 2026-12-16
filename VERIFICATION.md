@@ -1,4 +1,6 @@
 # 本机验证记录（Windows 11 / Go 1.23 / mihomo v1.19.34）
+> 注：后续安全修复已移除源码中硬编码的测试凭据、第三方域名、远程配置源、XOR 候选密钥，并对历史实测记录中的域名/公网 IP/用户名脱敏；相关端点改为在 data/config.json 中配置。
+
 
 时间：2026-11-18 01:20–01:45（UTC+8）
 程序：`flapp-web.exe -addr 127.0.0.1:18080 -data ./data`
@@ -122,17 +124,17 @@ GET /api/selfcheck
 OK   内核可执行 :: Mihomo Meta v1.19.34 windows amd64 with go1.26.11 …
 OK   代理端口监听 :: 127.0.0.1:17890
 OK   内核运行 :: pid=…
-OK   DNS redacted.example.com :: <6 个 IP>
-FAIL 面板[direct] redacted.example.com :: context deadline exceeded
+OK   DNS panel-sub.example.com :: <6 个 IP>
+FAIL 面板[direct] panel-sub.example.com :: context deadline exceeded
 ```
 
 ## 7. 面板可达性（为什么没用真实节点）
 
 ```
 GET /api/panel/diagnose
-  https://redacted.example.com  -> context deadline exceeded
-  https://redacted.example.com  -> context deadline exceeded
-  https://redacted.example.com   -> context deadline exceeded
+  https://panel-sub.example.com  -> context deadline exceeded
+  https://panel.example.com  -> context deadline exceeded
+  https://panel-b.example.com   -> context deadline exceeded
 
 curl 直连：全部 timeout
 curl 经境外代理（US 出口）：全部 timeout
@@ -207,7 +209,7 @@ GET  /api/state -> auto_refresh: {"hours":6,"message":""}
 ```
 已导出 72 个节点 -> nodes_from_client.yaml
 类型：anytls × 72（香港 / 台湾 / 新加坡 / 日本 / 美国 / 英国 / 马来西亚 / 土耳其）
-服务器：axals-…redacted-host.com:141xx
+服务器：node-a.example.net:141xx
 ```
 
 导入本系统后，经**带账号密码的代理入口**访问外网：
@@ -229,26 +231,26 @@ GET  /api/state -> auto_refresh: {"hours":6,"message":""}
 
 ```
 /api/v1/client/subscribe?token=…
-https://redacted.example.com/api/v1/user/getSubscribe
-https://redacted.example.com/v2/feed/access-token
-https://redacted.example.com/api/v1/user/info
+https://panel.example.com/api/v1/user/getSubscribe
+https://panel.example.com/v2/feed/access-token
+https://panel-b.example.com/api/v1/user/info
 /passport/auth/login、/passport/auth/token2Login、/passport/auth/register …
-远程配置源（带 ?t= 缓存戳）：redacted.example.com/remote-config.json、
-  redacted.example.com:59991/remote-config.json、以及一个 IPv6 字面量源
+远程配置源（带 ?t= 缓存戳）：cdn-config-1.example.com/remote-config.json、
+  cdn-config-4.example.com:59991/remote-config.json、以及一个 IPv6 字面量源
 ```
 
 结论：**API 前缀就是 `/api/v1`**，客户端并没有使用混淆前缀；此前「前缀未探明」的判断作废。
-DNS 侧 `redacted.example.com` 还有 CNAME `redacted.example.com`（6 个 A 记录）。
+DNS 侧 `panel.example.com` 还有 CNAME `panel-cname.example.com`（6 个 A 记录）。
 
 ### 12.2 面板可达性矩阵（本轮全部失败）
 
 | 路径 | 结果 |
 |---|---|
-| 本机直连 `redacted.example.com` | `context deadline exceeded` |
+| 本机直连 `panel.example.com` | `context deadline exceeded` |
 | 经 香港-01 / 台湾-01 / 日本-01 / 新加坡-01 / 美国-01 / 英国-01 | 全部超时 |
 | 经 `CHAIN 香港-01 → clean`（美国出口） | 超时 |
-| `http://redacted.example.com`（80 端口） | mihomo 回 `502`（隧道建立失败） |
-| `redacted.example.com` 同上 | 超时 |
+| `http://panel.example.com`（80 端口） | mihomo 回 `502`（隧道建立失败） |
+| `panel-b.example.com` 同上 | 超时 |
 | 远程配置 CDN `cdno01/apisa/tcdn` 的 `/remote-config.json` | `404`（文件已撤） |
 | 客户端自身 | 启动后 `lastUpdateDate` 仍为 13:54:53，未能刷新 ← 与"面板不可达"一致 |
 
@@ -259,7 +261,7 @@ DNS 侧 `redacted.example.com` 还有 CNAME `redacted.example.com`（6 个 A 记
 ```
 POST /api/sub/manual {"url":"https://api.example.com/api/v1/client/subscribe?token=T_deadbeef"}
 -> 502，errors 里依次尝试 4 个候选：
-   api.example.com / redacted.example.com / redacted.example.com / redacted.example.com
+   api.example.com / panel.example.com / panel-b.example.com / panel-sub.example.com
 ```
 
 旧版本只会请求 `api.example.com` 直接失败；现在会把客户端缓存的占位主机换成面板域名逐个试，
@@ -284,9 +286,9 @@ POST /api/node/delay {name:"CHAIN 香港-01 → clean"} -> delay=2655ms
 
 | 文件 | 改动 |
 |---|---|
-| `internal/panel/panel.go` | `DefaultDomains` 换成本轮实测域名；新增 `IsPlaceholderHost` / `ReplaceHost`（非占位地址原样返回） |
+| `internal/panel/panel.go` | 面板候选域名改由 config.json（panel_base / panel_extra_domains / panel_config_sources）注入；新增 `IsPlaceholderHost` / `ReplaceHost`（非占位地址原样返回） |
 | `internal/panel/panel_test.go` | 新增单元测试：`go test ./internal/panel` 通过 |
-| `internal/webui/server.go` | 订阅刷新 / 手动导入 / 定时刷新 / 面板登录统一走「候选地址」：占位主机按 面板地址→额外域名→内置域名 逐个替换，成功即回写 `subscribe_url`；`/api/chain` 对「自建出口但没选入口」给出提示 |
+| `internal/webui/server.go` | 订阅刷新 / 手动导入 / 定时刷新 / 面板登录统一走「候选地址」：占位主机按 面板地址→额外域名/配置候选 逐个替换，成功即回写 `subscribe_url`；`/api/chain` 对「自建出口但没选入口」给出提示 |
 | `dist/package/` | Windows、linux-amd64、linux-arm64 三个产物重建；`go vet ./...` 干净 |
 
 
@@ -347,7 +349,7 @@ DNS：@1.1.1.1 -> panel-overseas（1 IP）；@8.8.8.8 / @223.5.5.5 / @119.29.29.
 
 | 位置 | 检索方式 | 结果 |
 |---|---|---|
-| `data/app.so` | 全文搜 `redacted` / `redacted` / `panel` / `axapi` | **0 命中**；只有 3 个配置源域名（redacted-host / redacted-host / redacted-host），没有面板域名 |
+| `data/app.so` | 全文搜面板域名/配置源关键字（已脱敏） | **0 命中**；仅有 3 个远程配置源域名（已脱敏），没有面板域名 |
 | `shared_preferences.json` → `flutter.config.profiles[0].url` | `APEX` 解密 | `https://api.example.com/api/v1/client/subscribe?token=T_…`（host 是占位值） |
 | 同上 → `xboard_domain_subscription.subscribeUrl` | `APEX` 解密 | 同上形态，**另一个 token** |
 | `proxy_chain.json` | `APEX` 解密 | 只有 `clean` 节点与「香港-01 → clean」，无 URL |
@@ -368,9 +370,9 @@ Web 侧新增 `POST /api/panel/discover` 与「自动发现域名」按钮；「
 ```
 {"ok":false,"error":"远程配置源全部不可达，拿不到面板域名",
  "errors":[
-   {"source":"https://redacted.example.com/remote-config.json","error":"read: connection reset by peer"},
-   {"source":"https://redacted.example.com/remote-config.json","error":"HTTP 404 (153 字节)"},
-   {"source":"https://redacted.example.com/remote-config.json","error":"HTTP 404 (153 字节)"}]}
+   {"source":"https://cdn-config-1.example.com/remote-config.json","error":"read: connection reset by peer"},
+   {"source":"https://cdn-config-2.example.com/remote-config.json","error":"HTTP 404 (153 字节)"},
+   {"source":"https://cdn-config-3.example.com/remote-config.json","error":"HTTP 404 (153 字节)"}]}
 ```
 
 即：实现已与客户端同构，失败点是配置源本身不可用，不是路径/参数写错。
@@ -380,7 +382,7 @@ Web 侧新增 `POST /api/panel/discover` 与「自动发现域名」按钮；「
 ### 15.1 面板风控现状（重要）
 
 - 官方客户端 23:39:11 **刷新成功**（`lastUpdateDate` 前移，流量计数上涨）；
-- 同样的账号密码，用本程序（Go）从**本机**与**VPS**各登录一次，3 个域名全部 `404` / `timeout`；
+- 同样的账号密码，用本程序（Go）从**本机**与**VPS**各登录一次，候选域名全部 `404` / `timeout`；
 - 结论：面板对「非客户端指纹 + 机房/被探测过的 IP」会直接回默认 404 或超时。
   **不要用程序反复重试面板**，那正是触发风控的动作。
 
@@ -411,7 +413,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\sync_to_vps.ps1 `
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 同步后代理全挂，日志 `dns resolve failed: couldn't find ip` | 机场 23:39 轮换了节点域名，新域名 `axbtapp-…redacted-host.com` CNAME 到 `redacted.example.com`，**该目标既无 A 也无 AAAA** | 回滚到可用的旧节点清单；`sync_to_vps.ps1` 增加 DNS 预检，解析失败默认中止（`-Force` 可强制） |
+| 同步后代理全挂，日志 `dns resolve failed: couldn't find ip` | 机场 23:39 轮换了节点域名，新域名 `node-b.example.net` CNAME 到 `node-c.example.net`，**该目标既无 A 也无 AAAA** | 回滚到可用的旧节点清单；`sync_to_vps.ps1` 增加 DNS 预检，解析失败默认中止（`-Force` 可强制） |
 | VPS 重启后内核不自启 | systemd 单元没设 `FLAPP_AUTOSTART` | 单元加 `Environment=FLAPP_AUTOSTART=1`；`install.sh` 同步修改 |
 
 另修：`/api/import/client` 现在只在**出口为空**时补出口、入口为空时补入口，避免同步后链式被清空；
@@ -648,7 +650,7 @@ health_a/b: API 504 Timeout
 
 ### 21.2 根因：节点域名的多 A 轮询给出了「不该用」的边缘
 
-73 个节点全部挂在同一个域名 `axals-…redacted-host.com` 的不同端口上（14101–14198）。
+73 个节点全部挂在同一个域名 `node-a.example.net` 的不同端口上（14101–14198）。
 该域名对不同解析器返回不同边缘 IP，实测：
 
 | 边缘 IP | TCP 14101 | 说明 |
@@ -680,7 +682,7 @@ DNS 本身、VPS 出网（baidu 200 / cloudflare 200）、节点 TCP 端口都�
 
 ```yaml
 hosts:
-  redacted.example.com:
+  node-a.example.net:
     - REDACTED_IP
 ```
 
@@ -714,7 +716,7 @@ UI 报 `A 口异常：API 504 Timeout · B 口异常：API 504 Timeout`。
 
 | 项 | 旧（18:23 可用） | 新（客户端内存里的当前值） |
 |---|---|---|
-| 节点域名 | `redacted.example.com` | `redacted.example.com` |
+| 节点域名 | `node-a.example.net` | `node-b.example.net` |
 | 旧域名 A 记录 | 有 | **无**（仅 SOA，1.1.1.1/8.8.8.8/223.5.5.5/119.29.29.29 全部空答案） |
 | 旧边缘 IP | 仅 1 个可达 | 全部 timeout |
 | SNI / 端口 / 密码 | — | 未变 |
@@ -987,7 +989,7 @@ DELETE a -> 200，A 链接 404，B 仍可用      两个都撤销 -> 密钥清�
 |---|---|---|---|
 | 节点 `server` | `axals-45wo783752.z68ipgqaxq7.…` | `axbtapp-4fe9jai3g.31s6txdtzf.…` | 网关里固定 IP 全部失效，必须换 |
 | 节点名/端口/SNI/口令 | 72 个 anytls | 同名节点完全一致，端口集微调 | 无需重配链式 |
-| 订阅主机 | `redacted.example.com` 等 | `redacted.example.com` | 已加入 `panel.DefaultDomains` 首位 |
+| 订阅主机 | <旧面板域名> | <新面板域名> | 域名改由 config.json 配置，不再内置 |
 | 客户端 profile | 1 个 | 2 个，当前为第 2 个 | `-import-client` 原先读 `profiles[0]` 会取空 → 已修 |
 | 内核配置 | 磁盘配置 | `-f -`（stdin） | 运行时只能从内存导出节点 |
 
@@ -997,7 +999,7 @@ DELETE a -> 200，A 链接 404，B 仍可用      两个都撤销 -> 密钥清�
    否则取第一个 `url` 非空的；`parseClientProfiles` 统一解析。
    `import.go` 的流量与 `profile_url` 都改用它（原来硬编码 `profiles[0]`）。
    配 6 个单元测试（多 profile/单 profile/未知 id/空与非法 JSON）。
-2. `internal/panel/panel.go`：`DefaultDomains` 首位加入 `https://redacted.example.com`。
+2. `internal/panel/panel.go`：移除内置 `DefaultDomains` / 远程配置源 / XOR 候选密钥，改由 config.json 注入。
 3. `internal/webui/clash_export_test.go`：`TestHandleChainCalibratesPROXY…` 用 `#!/bin/sh`
    包装测试二进制充当内核，Windows 不支持 shebang → 加 `runtime.GOOS == "windows"` 时 `t.Skip`。
    该失败**在我改动之前就存在**（已在未修改的 HEAD 上复现），不是本次引入。

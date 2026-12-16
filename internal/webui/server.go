@@ -48,9 +48,9 @@ type Server struct {
 	bestNode string
 	speedAt  int64
 	// 自愈：连续失败计数与上次自愈时间
-	failStreak   int
-	lastRecover  time.Time
-	recoverCount int
+	failStreak        int
+	lastRecover       time.Time
+	recoverCount      int
 	wantRunning       bool
 	subSeq            uint64
 	pendingCalibrateB string
@@ -79,9 +79,13 @@ func New(cfg *store.Config, eng *engine.Engine) *Server {
 func (s *Server) newPanel(proxy string) *panel.Client {
 	s.cfg.Mu.Lock()
 	prefix := s.cfg.APIPrefix
+	sources := append([]string(nil), s.cfg.PanelConfigSources...)
+	xorKeys := append([]string(nil), s.cfg.PanelXorKeys...)
 	s.cfg.Mu.Unlock()
 	c := panel.New(proxy)
 	c.Prefix = prefix
+	c.RemoteConfigSources = sources
+	c.RemoteXorKeys = xorKeys
 	return c
 }
 
@@ -498,8 +502,15 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	bases = append(bases, found...)
 	bases = append(bases, panelExtra...)
-	bases = append(bases, panel.DefaultDomains...)
 	bases = dedupeStrings(bases)
+	if len(bases) == 0 {
+		writeJSON(w, 400, map[string]interface{}{
+			"ok":    false,
+			"error": "未配置面板地址或候选域名",
+			"hint":  "请在「面板地址」填写地址，或在 data/config.json 配置 panel_extra_domains / panel_config_sources",
+		})
+		return
+	}
 
 	type attempt struct {
 		client *panel.Client
@@ -563,7 +574,7 @@ func (s *Server) handlePanelLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 502, map[string]interface{}{
 		"ok":     false,
-		"error":  "面板服务不可达（直连 + 经节点、3 个域名均失败）",
+		"error":  "面板服务不可达（直连 + 经节点、所有候选域名均失败）",
 		"hint":   "这是面板侧连不上，不是账号问题。已有可用订阅链接的话，直接在「手动导入」粘贴即可，不用登录面板。",
 		"errors": errs,
 	})
@@ -1653,7 +1664,7 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 502, map[string]interface{}{
 		"ok":     false,
 		"error":  "远程配置源全部不可达，拿不到面板域名",
-		"hint":   "这些源（remote-config.json）是客户端唯一的域名来源；源挂了就只能手填面板地址，或用能用的环境里导出的订阅链接。",
+		"hint":   "未配置远程配置源或源全部不可达；可在 data/config.json 配置 panel_config_sources，或直接在「面板地址」手填面板地址，或使用已有订阅链接。",
 		"errors": allErrs,
 	})
 }
@@ -1664,7 +1675,7 @@ func (s *Server) handleDiagnose(w http.ResponseWriter, r *http.Request) {
 	extra := append([]string(nil), s.cfg.PanelExtra...)
 	fetchProxy := s.cfg.FetchProxy
 	s.cfg.Mu.Unlock()
-	bases := dedupeStrings(append(extra, panel.DefaultDomains...))
+	bases := dedupeStrings(extra)
 	type result struct {
 		Base string `json:"base"`
 		OK   bool   `json:"ok"`
@@ -1768,7 +1779,6 @@ func (s *Server) subURLCandidates(subURL string) []string {
 			bases = append(bases, panelBase)
 		}
 		bases = append(bases, panelExtra...)
-		bases = append(bases, panel.DefaultDomains...)
 		for _, b := range dedupeStrings(bases) {
 			if c := panel.ReplaceHost(subURL, b); c != subURL {
 				out = append(out, c)
@@ -1863,7 +1873,7 @@ func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
 	add("内核运行", st.Running, fmt.Sprintf("pid=%d err=%s", st.PID, st.LastError))
 
 	// DNS 解析
-	for _, b := range dedupeStrings(append(append([]string{}, s.cfg.PanelExtra...), panel.DefaultDomains...)) {
+	for _, b := range dedupeStrings(append([]string{}, s.cfg.PanelExtra...)) {
 		h := hostOf(b)
 		if ips, err := net.LookupHost(h); err == nil {
 			add("DNS "+h, true, strings.Join(ips, ", "))
@@ -1888,7 +1898,7 @@ func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
 			}{"via-node", s.newPanel(s.engineProxyURL())})
 		}
 		for _, pr := range probers {
-			for _, b := range dedupeStrings(append(append([]string{}, s.cfg.PanelExtra...), panel.DefaultDomains...)) {
+			for _, b := range dedupeStrings(append([]string{}, s.cfg.PanelExtra...)) {
 				ctx, cancel := contextWithTimeout(10 * time.Second)
 				err := pr.client.Probe(ctx, b)
 				cancel()
@@ -2024,7 +2034,7 @@ func (s *Server) handleImportClient(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "added": added, "skipped": skipped,
 		"subscribe_set": subSet, "warnings": in.Warnings,
 		"applied": applied,
-		"chain": map[string]interface{}{"entry": entries, "exit": exit},
+		"chain":   map[string]interface{}{"entry": entries, "exit": exit},
 	})
 }
 

@@ -1378,7 +1378,7 @@ $("#recheck").addEventListener("click", async () => {
 });
 
 $("#panelDiscover").addEventListener("click", async () => {
-  $("#panelMsg").textContent = "正在按客户端方式拉取远程配置（remote-config.json）…";
+  $("#panelMsg").textContent = "正在按客户端方式拉取远程配置…";
   const r = await api("/api/panel/discover");
   if (r.ok) {
     const d = r.domains || [];

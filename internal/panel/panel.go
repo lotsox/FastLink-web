@@ -17,30 +17,16 @@ import (
 	"time"
 )
 
-// DefaultDomains 是客户端实际使用的面板域名（2026-11-18 从运行中客户端内存取证：
-// 请求地址为 https://redacted.example.com/api/v1/user/getSubscribe 等，
-// 另有 /v2/feed/access-token；备域 redacted.example.com）。
-var DefaultDomains = []string{
-	// 2026-12-15 从 7.5.1 客户端本地数据解出的当前订阅主机（/api/v1/client/subscribe），
-	// 此前三个 redacted/redacted 域名已不再解析，保留在后面仅作历史候选。
-	"https://redacted.example.com",
-	"https://redacted.example.com",
-	"https://redacted.example.com",
-	"https://redacted.example.com",
-}
-
-// 远程配置源（XOR+Base64），用于动态发现面板域名
-var RemoteConfigSources = []string{
-	"https://redacted.example.com/remote-config.json",
-	"https://redacted.example.com/remote-config.json",
-	"https://redacted.example.com/remote-config.json",
-}
-
 type Client struct {
 	HTTP      *http.Client
 	UA        string
 	FetchProx string // 拉取订阅时的上游代理
 	Prefix    string // API 前缀，默认 /api/v1
+
+	// RemoteConfigSources / RemoteXorKeys 由调用方从 config.json 注入，
+	// 源码不再内置特定的第三方域名或候选密钥。
+	RemoteConfigSources []string
+	RemoteXorKeys       []string
 }
 
 func New(fetchProxy string) *Client {
@@ -387,7 +373,11 @@ type RemoteConfig struct {
 // 返回第二个值记录每个源失败的原因。
 func (c *Client) DiscoverDomains(ctx context.Context, xorKey string) (*RemoteConfig, map[string]string) {
 	errs := map[string]string{}
-	for _, src := range RemoteConfigSources {
+	if len(c.RemoteConfigSources) == 0 {
+		errs["panel_config_sources"] = "未配置远程配置源（panel_config_sources）"
+		return nil, errs
+	}
+	for _, src := range c.RemoteConfigSources {
 		u := src
 		if strings.Contains(u, "?") {
 			u += "&"
@@ -410,7 +400,7 @@ func (c *Client) DiscoverDomains(ctx context.Context, xorKey string) (*RemoteCon
 			errs[src] = fmt.Sprintf("HTTP %d (%d 字节)", code, len(b))
 			continue
 		}
-		rc, derr := decodeRemoteConfig(b, xorKey)
+		rc, derr := decodeRemoteConfig(b, c.xorKeys(xorKey))
 		if derr != nil {
 			errs[src] = derr.Error()
 			continue
@@ -423,8 +413,11 @@ func (c *Client) DiscoverDomains(ctx context.Context, xorKey string) (*RemoteCon
 
 // FetchRemoteConfig 尝试从 CDN 配置源获取域名列表
 func (c *Client) FetchRemoteConfig(ctx context.Context, xorKey string) (*RemoteConfig, error) {
+	if len(c.RemoteConfigSources) == 0 {
+		return nil, fmt.Errorf("未配置远程配置源（panel_config_sources）")
+	}
 	var lastErr error
-	for _, src := range RemoteConfigSources {
+	for _, src := range c.RemoteConfigSources {
 		req, err := http.NewRequestWithContext(ctx, "GET", src, nil)
 		if err != nil {
 			lastErr = err
@@ -439,7 +432,7 @@ func (c *Client) FetchRemoteConfig(ctx context.Context, xorKey string) (*RemoteC
 			lastErr = fmt.Errorf("%s HTTP %d", src, code)
 			continue
 		}
-		rc, err := decodeRemoteConfig(b, xorKey)
+		rc, err := decodeRemoteConfig(b, c.xorKeys(xorKey))
 		if err != nil {
 			lastErr = err
 			continue
@@ -453,13 +446,22 @@ func (c *Client) FetchRemoteConfig(ctx context.Context, xorKey string) (*RemoteC
 	return nil, lastErr
 }
 
-func decodeRemoteConfig(b []byte, xorKey string) (*RemoteConfig, error) {
+func (c *Client) xorKeys(extra string) []string {
+	keys := make([]string, 0, len(c.RemoteXorKeys)+1)
+	if strings.TrimSpace(extra) != "" {
+		keys = append(keys, extra)
+	}
+	keys = append(keys, c.RemoteXorKeys...)
+	return keys
+}
+
+func decodeRemoteConfig(b []byte, xorKeys []string) (*RemoteConfig, error) {
 	text := strings.TrimSpace(string(b))
 	candidates := [][]byte{}
 	if strings.HasPrefix(text, "{") {
 		candidates = append(candidates, []byte(text))
 	}
-	for _, kb := range keyCandidates(xorKey) {
+	for _, kb := range keyCandidates(xorKeys) {
 		if dec, err := decodeMaybeBase64(text); err == nil {
 			candidates = append(candidates, xorBytes(dec, kb))
 		}
@@ -471,16 +473,18 @@ func decodeRemoteConfig(b []byte, xorKey string) (*RemoteConfig, error) {
 			return &rc, nil
 		}
 	}
-	return nil, fmt.Errorf("远程配置解密失败（%d 字节）", len(b))
+	return nil, fmt.Errorf("远程配置解密失败（%d 字节；如载荷为 XOR+Base64 请在 config.json 配置 panel_xor_keys）", len(b))
 }
 
-func keyCandidates(extra string) [][]byte {
+func keyCandidates(in []string) [][]byte {
+	seen := map[string]bool{}
 	keys := [][]byte{}
-	if extra != "" {
-		keys = append(keys, []byte(extra))
-	}
-	known := []string{}
-	for _, k := range known {
+	for _, raw := range in {
+		k := strings.TrimSpace(raw)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
 		keys = append(keys, []byte(k))
 	}
 	return keys

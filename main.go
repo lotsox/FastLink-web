@@ -92,7 +92,7 @@ func main() {
 		}
 	}
 	if cfg.InitialAdminPass != "" && *adminPw == "" && !*setOnly {
-		log.Printf("首次启动已生成随机 Web 管理密码: %s（请登录后及时修改）", cfg.InitialAdminPass)
+		log.Printf("已生成随机 Web 管理密码: %s（请登录后及时修改）", cfg.InitialAdminPass)
 	}
 
 	eng := engine.New(cfg.APIAddr, cfg.APISecret)
@@ -147,7 +147,6 @@ func runPanelLogin(cfg *store.Config, base, email, pass string) error {
 		bases = append(bases, cfg.PanelBase)
 	}
 	bases = append(bases, cfg.PanelExtra...)
-	bases = append(bases, panel.DefaultDomains...)
 	seen := map[string]bool{}
 	uniq := bases[:0]
 	for _, b := range bases {
@@ -157,6 +156,10 @@ func runPanelLogin(cfg *store.Config, base, email, pass string) error {
 		}
 		seen[b] = true
 		uniq = append(uniq, b)
+	}
+
+	if len(uniq) == 0 {
+		return fmt.Errorf("未配置面板地址：请通过 -panel-base 传入，或在 config.json 配置 panel_extra_domains")
 	}
 
 	cl := panel.New(cfg.FetchProxy)

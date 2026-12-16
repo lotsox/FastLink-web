@@ -120,7 +120,7 @@ docker compose -f deploy/docker-compose.yml logs -f flapp-web
 ```
 
 - 端口：`8080` Web、`7890` A、`7891` B；数据卷 `./data:/data`；
-- 首次启动若未用 `-admin-pass`，日志会打印 `首次启动已生成随机 Web 管理密码: xxxxxxxxxxxx`，从日志里取；
+- 未用 `-admin-pass` 时，启动日志会打印 `已生成随机 Web 管理密码: xxxxxxxxxxxx`（全新安装及旧配置缺少 admin_hash 都会随机生成），从日志里取；
 - 容器内 mihomo 在 `/usr/local/bin/mihomo`（由 `-core` 指定）。
 
 ---
@@ -267,6 +267,7 @@ powershell -File tools\sync_to_vps.ps1 -Vps <VPS_IP> -AdminPass '<ADMIN_PASS>'
 - 发出去的 Clash 链接 = 代理口令；泄露就「撤销」，或改口令（全部链接失效）。
 - 面板不是必须的：能拿到订阅链接/节点 YAML 就够；面板风控很严时不要反复登录。
 - 节点/订阅读到的 JSON/YAML 都可能含凭据，贴到工单/聊天前先脱敏。
+- 源码不内置第三方面板域名、远程配置源或 XOR 密钥，也不保留固定管理密码回退值；相关端点按需在 `data/config.json` 配置。
 
 ---
 
@@ -279,7 +280,7 @@ powershell -File tools\sync_to_vps.ps1 -Vps <VPS_IP> -AdminPass '<ADMIN_PASS>'
 - 入站用户名/口令可为空（无鉴权模式，**默认仍要求**，不建议开）；
 - A/B 口独立选节点（A 口是 `A_PORT` 组，可单独指定/切换）、B 口校准、真实入口 TCP/UDP 探测；
 - `enter/exit` 冷启动与并发安全、`-core`/`-addr` 等部署加固、WSL 内核定位；
-- 7.5.1 适配：多 profile 选当前（`currentProfileId`）、新订阅域名 `redacted.example.com` 加入默认域；
+- 7.5.1 适配：多 profile 选当前（`currentProfileId`）；面板域名/配置源不再内置，改由 config.json 的 `panel_base` / `panel_extra_domains` / `panel_config_sources` 配置；
 - 内置 mihomo 仍是 **v1.19.34**。
 
 **验证过的**：`go vet ./...`、`go test ./...` 全绿（本机）；本地 Windows 用临时目录起过新二进制（登录/state/UI 200）。

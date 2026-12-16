@@ -46,19 +46,21 @@ type Config struct {
 	InitialAdminPass string `json:"-"`
 
 	// 面板（XBoard / V2Board）
-	PanelBase        string   `json:"panel_base"`
-	PanelExtra       []string `json:"panel_extra_domains"`
-	PanelEmail       string   `json:"panel_email"`
-	PanelToken       string   `json:"panel_token"`
-	PanelSecret      string   `json:"panel_secret"`       // 登录口令；仅手动登录时使用
-	PanelAutoRelogin bool     `json:"panel_auto_relogin"` // 是否允许后台自动重登面板（默认关闭，避免触发风控）
-	LastPanelLogin   int64    `json:"last_panel_login"`   // 上次手动登录时间：用于冷却，防止连点触发风控
-	SubURL           string   `json:"subscribe_url"`
-	SubRefreshHours  int      `json:"sub_refresh_hours"`
-	APIPrefix        string   `json:"api_prefix"`
-	HealthMinutes    int      `json:"health_minutes"`
-	SubUA            string   `json:"sub_ua"`
-	FetchProxy       string   `json:"fetch_proxy"` // 拉取订阅时使用的上游代理（可选）
+	PanelBase          string   `json:"panel_base"`
+	PanelExtra         []string `json:"panel_extra_domains"`
+	PanelConfigSources []string `json:"panel_config_sources,omitempty"` // 远程配置源列表（可选，不再内置）
+	PanelXorKeys       []string `json:"panel_xor_keys,omitempty"`       // 远程配置 XOR 候选密钥（可选，不再内置）
+	PanelEmail         string   `json:"panel_email"`
+	PanelToken         string   `json:"panel_token"`
+	PanelSecret        string   `json:"panel_secret"`       // 登录口令；仅手动登录时使用
+	PanelAutoRelogin   bool     `json:"panel_auto_relogin"` // 是否允许后台自动重登面板（默认关闭，避免触发风控）
+	LastPanelLogin     int64    `json:"last_panel_login"`   // 上次手动登录时间：用于冷却，防止连点触发风控
+	SubURL             string   `json:"subscribe_url"`
+	SubRefreshHours    int      `json:"sub_refresh_hours"`
+	APIPrefix          string   `json:"api_prefix"`
+	HealthMinutes      int      `json:"health_minutes"`
+	SubUA              string   `json:"sub_ua"`
+	FetchProxy         string   `json:"fetch_proxy"` // 拉取订阅时使用的上游代理（可选）
 
 	// 代理入口
 	ListenAddr   string `json:"listen_addr"`
@@ -135,9 +137,9 @@ func Open(dir string) (*Config, error) {
 		return nil, err
 	}
 	_, hasSubRefresh := raw["sub_refresh_hours"]
-	defaults(cfg, fresh, hasSubRefresh)
+	adminReset := defaults(cfg, fresh, hasSubRefresh)
 	current = cfg
-	if fresh {
+	if fresh || adminReset {
 		if err := saveLocked(); err != nil {
 			return nil, err
 		}
@@ -145,20 +147,19 @@ func Open(dir string) (*Config, error) {
 	return cfg, nil
 }
 
-func defaults(c *Config, fresh, hasSubRefresh bool) {
+func defaults(c *Config, fresh, hasSubRefresh bool) (adminReset bool) {
 	if c.AdminUser == "" {
 		c.AdminUser = "admin"
 	}
 	if c.AdminSalt == "" {
 		c.AdminSalt = randToken(16)
 	}
+	// 管理密码缺失（无论是首次启动还是旧配置缺少 admin_hash）都生成随机密码，
+	// 不保留任何固定回退口令；生成结果由初始密码字段带回给启动日志提示。
 	if c.AdminPass == "" {
-		if fresh {
-			c.InitialAdminPass = randAlnum(12)
-			c.AdminPass = HashPassword(c.InitialAdminPass, c.AdminSalt)
-		} else {
-			c.AdminPass = HashPassword(randAlnum(12), c.AdminSalt)
-		}
+		c.InitialAdminPass = randAlnum(12)
+		c.AdminPass = HashPassword(c.InitialAdminPass, c.AdminSalt)
+		adminReset = true
 	}
 	if c.ListenAddr == "" {
 		c.ListenAddr = "0.0.0.0"
@@ -209,6 +210,7 @@ func defaults(c *Config, fresh, hasSubRefresh bool) {
 			c.CorePath = localCore
 		}
 	}
+	return adminReset
 }
 
 func Get() *Config { mu.Lock(); defer mu.Unlock(); return current }
