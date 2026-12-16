@@ -93,6 +93,16 @@ func ResolveNodeHosts(nodes []store.Node, pins map[string][]string, dnsBudget, p
 				}
 			}()
 		}
+		// DoH + 后端池兄弟枚举：系统/公共 UDP 解析拿不到或只有死 IP 时的兜底
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			if ips := discoverBackendIPs(ctx, host, 15); len(ips) > 0 {
+				addIPs(host, ips)
+			}
+		}()
 	}
 	wg.Wait()
 
