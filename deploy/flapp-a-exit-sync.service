@@ -1,0 +1,13 @@
+[Unit]
+Description=Flapp Web manual exit sync for A port
+After=flapp-web.service
+Wants=flapp-web.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/flapp-a-exit-sync
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

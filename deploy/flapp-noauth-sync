@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -u
+CFG=/opt/flapp/data/core/config.yaml
+APP=/opt/flapp/data/config.json
+CTRL=http://127.0.0.1:19090
+applied_hash=""
+
+reload_core() {
+  local secret code
+  secret=$(jq -r '.api_secret // empty' "$APP" 2>/dev/null) || return 1
+  [ -n "$secret" ] || return 1
+  code=$(curl -sS -o /dev/null --max-time 8 -w '%{http_code}' \
+    -X PUT "$CTRL/configs?force=true" \
+    -H "Authorization: Bearer $secret" \
+    -H 'Content-Type: application/json' \
+    --data '{"path":"/opt/flapp/data/core/config.yaml"}' 2>/dev/null) || return 1
+  [ "$code" = "204" ]
+}
+
+while true; do
+  sleep 2
+  [ -s "$CFG" ] || continue
+
+  hash=$(sha256sum "$CFG" | awk '{print $1}')
+  if grep -q '^authentication:' "$CFG"; then
+    ready=0
+    secret=$(jq -r '.api_secret // empty' "$APP" 2>/dev/null) || secret=""
+    for _ in $(seq 1 20); do
+      code=$(curl -sS -o /dev/null --max-time 3 -w '%{http_code}' \
+        -H "Authorization: Bearer $secret" "$CTRL/version" 2>/dev/null) || code=""
+      if [ "$code" = "200" ]; then ready=1; break; fi
+      sleep 1
+    done
+    [ "$ready" -eq 1 ] || continue
+
+    tmp=$(mktemp /tmp/flapp-noauth.XXXXXX)
+    awk 'BEGIN{skip=0} /^authentication:[[:space:]]*$/{skip=1;next} skip && /^[^[:space:]-]/{skip=0} !skip{print}' "$CFG" > "$tmp"
+    install -o root -g root -m 600 "$tmp" "$CFG"
+    if reload_core; then
+      applied_hash=$(sha256sum "$CFG" | awk '{print $1}')
+      echo "已移除入站 authentication 并热重载"
+    else
+      echo "移除 authentication 后热重载失败，将继续重试"
+    fi
+    continue
+  fi
+
+  if [ "$hash" != "$applied_hash" ]; then
+    if reload_core; then
+      applied_hash=$hash
+      echo "配置已无 authentication，热重载完成"
+    fi
+  fi
+done

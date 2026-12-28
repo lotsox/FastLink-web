@@ -1,0 +1,13 @@
+[Unit]
+Description=Flapp Web no-auth config sync
+After=flapp-web.service
+Wants=flapp-web.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/flapp-noauth-sync
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

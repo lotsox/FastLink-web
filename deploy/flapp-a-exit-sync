@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -u
+APP=${FLAPP_APP_CONFIG:-/opt/flapp/data/config.json}
+CFG=${FLAPP_CORE_CONFIG:-/opt/flapp/data/core/config.yaml}
+CTRL=${FLAPP_CTRL:-http://127.0.0.1:19090}
+DRY=${FLAPP_SYNC_DRY_RUN:-0}
+applied=""
+
+get_a_proxy() {
+  python3 - "$CFG" <<'PY'
+import re, sys
+from pathlib import Path
+p=Path(sys.argv[1])
+if not p.exists(): raise SystemExit(1)
+lines=p.read_text(encoding='utf-8').splitlines()
+for i,line in enumerate(lines):
+    if re.match(r'^\s*name:\s*proxy-a\s*$', line):
+        for nxt in lines[i+1:i+7]:
+            m=re.match(r'^\s*proxy:\s*["\']?([^"\'\s#]+)', nxt)
+            if m:
+                print(m.group(1)); raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+set_a_proxy() {
+  local desired=$1
+  python3 - "$CFG" "$desired" <<'PY'
+import json, re, sys, tempfile, os
+from pathlib import Path
+p=Path(sys.argv[1]); desired=sys.argv[2]
+lines=p.read_text(encoding='utf-8').splitlines(keepends=True)
+found=False
+for i,line in enumerate(lines):
+    if re.match(r'^\s*name:\s*proxy-a\s*$', line):
+        for j in range(i+1, min(i+7, len(lines))):
+            if re.match(r'^\s*proxy:\s*', lines[j]):
+                nl='\n' if lines[j].endswith('\n') else ''
+                lines[j]=f'      proxy: {json.dumps(desired, ensure_ascii=False)}{nl}'
+                found=True; break
+        if found: break
+if not found: raise SystemExit('proxy-a listener not found')
+fd,tmp=tempfile.mkstemp(prefix='flapp-a-exit.', dir='/tmp')
+with os.fdopen(fd,'w',encoding='utf-8') as f: f.writelines(lines)
+os.chmod(tmp,0o600)
+print(tmp)
+PY
+}
+
+reload_core() {
+  local secret code
+  secret=$(jq -r '.api_secret // empty' "$APP" 2>/dev/null) || return 1
+  [ -n "$secret" ] || return 1
+  code=$(curl -sS -o /dev/null --max-time 8 -w '%{http_code}' \
+    -X PUT "$CTRL/configs?force=true" \
+    -H "Authorization: Bearer $secret" \
+    -H 'Content-Type: application/json' \
+    --data '{"path":"/opt/flapp/data/core/config.yaml"}' 2>/dev/null) || return 1
+  [ "$code" = "204" ]
+}
+
+while true; do
+  sleep 2
+  [ -s "$APP" ] && [ -s "$CFG" ] || continue
+  auto=$(jq -r '.chain_auto_entry // false' "$APP" 2>/dev/null) || continue
+  exit_name=$(jq -r '.exit_node // empty' "$APP" 2>/dev/null) || continue
+  entries_len=$(jq -r '(.entry_nodes // []) | length' "$APP" 2>/dev/null) || continue
+  desired=BEST
+  if [ "$auto" = "false" ] && [ -n "$exit_name" ]; then
+    if [ "$entries_len" -gt 0 ]; then desired=PROXY; else desired=$exit_name; fi
+  fi
+  current=$(get_a_proxy 2>/dev/null) || continue
+  [ "$current" = "$desired" ] && continue
+  if [ "$DRY" = "1" ]; then
+    echo "dry-run: proxy-a $current -> $desired"
+    sleep 10
+    continue
+  fi
+
+  ready=0
+  secret=$(jq -r '.api_secret // empty' "$APP" 2>/dev/null) || secret=""
+  for _ in $(seq 1 20); do
+    code=$(curl -sS -o /dev/null --max-time 3 -w '%{http_code}' -H "Authorization: Bearer $secret" "$CTRL/version" 2>/dev/null) || code=""
+    if [ "$code" = "200" ]; then ready=1; break; fi
+    sleep 1
+  done
+  [ "$ready" -eq 1 ] || continue
+
+  tmp=$(set_a_proxy "$desired") || continue
+  install -o root -g root -m 600 "$tmp" "$CFG"
+  [ -e "$tmp" ] && unlink "$tmp"
+  if reload_core; then
+    echo "proxy-a 已切换: $current -> $desired"
+  else
+    echo "proxy-a 切换后热重载失败，将继续重试"
+  fi
+done

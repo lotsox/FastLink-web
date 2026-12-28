@@ -241,6 +241,25 @@ powershell -File tools\sync_to_vps.ps1 -Vps <VPS_IP> -AdminPass '<ADMIN_PASS>'
 | 回滚 | 用旧二进制替换 → `restart`（配置向下兼容） |
 | 重新安装 | 停服务，删 `/opt/flapp/data/config.json` 会连管理密码、节点、口令一起丢——先备份 |
 
+### 7.1 辅助 systemd 服务（`deploy/`，按需安装）
+
+主程序之外的两个独立看护脚本，来自 3.89 实机（2026-12-21 手工部署），默认**不随 `install.sh` 安装**，需要时手工装：
+
+| 服务 | 作用 | 状态（3.89 实测） |
+|---|---|---|
+| `flapp-a-exit-sync` | 每 2s 比对 `config.json` 的 `chain_auto_entry` / `exit_node` / `entry_nodes` 与内核配置里 `proxy-a` 监听的 `proxy:` 字段；手动出口变更后自动改写 `config.yaml` 并经 mihomo API 热重载 | enabled，活跃 |
+| `flapp-noauth-sync` | 检测生成的 `config.yaml` 中的入站 `authentication:` 段并移除后热重载（免认证模式兜底） | 已停用（`d5c690a` 后主程序原生支持空凭据，此脚本不再需要） |
+
+安装方式（目标机）：
+
+```bash
+install -m 0755 flapp-a-exit-sync /usr/local/sbin/
+install -m 0644 flapp-a-exit-sync.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now flapp-a-exit-sync
+```
+
+两脚本均依赖 `jq`、`python3`、`curl`；A 口同步脚本可用环境变量 `FLAPP_APP_CONFIG` / `FLAPP_CORE_CONFIG` / `FLAPP_CTRL` / `FLAPP_SYNC_DRY_RUN` 覆盖路径与 dry-run。
+
 ---
 
 ## 8. 故障排查
