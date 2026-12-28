@@ -56,7 +56,7 @@ func TestQueryDOHParsesCNAMEAndA(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ips, cname, err := queryDOH(context.Background(), srv.URL+"/resolve?name=%s&type=A", "x.example.com")
+	ips, cname, err := queryDOH(context.Background(), srv.URL+"/resolve?name=%s&type=%s", "x.example.com", "A")
 	if err != nil {
 		t.Fatalf("queryDOH: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestDiscoverBackendIPsEnumeratesSiblings(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	dohEndpoints = []string{srv.URL + "/resolve?name=%s&type=A"}
+	dohEndpoints = []string{srv.URL + "/resolve?name=%s&type=%s"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -111,16 +111,55 @@ func TestDiscoverBackendIPsDirectAReturnsWithoutEnumeration(t *testing.T) {
 		w.Write([]byte(`{"Status":0,"Answer":[{"type":1,"data":"203.0.113.5"}]}`))
 	}))
 	defer srv.Close()
-	dohEndpoints = []string{srv.URL + "/resolve?name=%s&type=A"}
+	dohEndpoints = []string{srv.URL + "/resolve?name=%s&type=%s"}
 
 	ips := discoverBackendIPs(context.Background(), "node.example.com", 15)
 	if len(ips) != 1 || ips[0] != "203.0.113.5" {
 		t.Fatalf("ips=%v", ips)
 	}
-	if calls != 1 {
-		t.Fatalf("expected single direct query, got %d calls", calls)
+	if calls != 2 {
+		t.Fatalf("expected A+AAAA direct queries (2 calls), got %d calls", calls)
 	}
 	if !strings.Contains(ips[0], ".") {
 		t.Fatal("bad ip")
+	}
+}
+
+func TestQueryDOHParsesAAAA(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("type") != "AAAA" {
+			t.Fatalf("qtype=%q want AAAA", r.URL.Query().Get("type"))
+		}
+		w.Header().Set("Content-Type", "application/dns-json")
+		_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"type":28,"data":"2001:db8::10"}]}`))
+	}))
+	defer srv.Close()
+
+	ips, _, err := queryDOH(context.Background(), srv.URL+"/resolve?name=%s&type=%s", "x.example.com", "AAAA")
+	if err != nil {
+		t.Fatalf("queryDOH: %v", err)
+	}
+	if len(ips) != 1 || ips[0] != "2001:db8::10" {
+		t.Fatalf("ips=%v", ips)
+	}
+}
+
+func TestDiscoverBackendIPsAAAAOnly(t *testing.T) {
+	old := dohEndpoints
+	defer func() { dohEndpoints = old }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("type") == "AAAA" {
+			w.Write([]byte(`{"Status":0,"Answer":[{"type":28,"data":"2001:db8::20"}]}`))
+			return
+		}
+		w.Write([]byte(`{"Status":3,"Answer":[]}`))
+	}))
+	defer srv.Close()
+	dohEndpoints = []string{srv.URL + "/resolve?name=%s&type=%s"}
+
+	ips := discoverBackendIPs(context.Background(), "node.example.com", 4)
+	if len(ips) != 1 || ips[0] != "2001:db8::20" {
+		t.Fatalf("ips=%v", ips)
 	}
 }

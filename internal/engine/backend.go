@@ -19,11 +19,12 @@ import (
 // 当系统 DNS 拿不到地址时，这里用 DoH 问一次拿到 CNAME，再枚举同前缀的后端
 // 兄弟名逐个解析、探测。这样 web 端自己就能发现活边缘，不依赖外部喂 IP。
 
-// dohEndpoints 是 JSON DoH 端点（均返回 application/dns-json 兼容结构）
+// dohEndpoints 是 JSON DoH 端点（均返回 application/dns-json 兼容结构）。
+// 两个 %s 依次为 name、qtype（A / AAAA）。
 var dohEndpoints = []string{
-	"https://223.5.5.5/resolve?name=%s&type=A",
-	"https://dns.alidns.com/resolve?name=%s&type=A",
-	"https://doh.pub/dns-query?name=%s&type=A",
+	"https://223.5.5.5/resolve?name=%s&type=%s",
+	"https://dns.alidns.com/resolve?name=%s&type=%s",
+	"https://doh.pub/dns-query?name=%s&type=%s",
 }
 
 // dohHTTPClient 不走环境代理（DoH 直连更可控），由调用方用 context 控制超时。
@@ -40,9 +41,9 @@ type dohAnswer struct {
 	} `json:"Answer"`
 }
 
-// queryDOH 向一个 JSON DoH 端点问 name 的 A 记录；返回 A 地址与第一个 CNAME 目标。
-func queryDOH(ctx context.Context, endpoint, name string) (ips []string, cname string, err error) {
-	u := fmt.Sprintf(endpoint, url.QueryEscape(name))
+// queryDOH 向一个 JSON DoH 端点问 name 的 A/AAAA 记录；返回地址与第一个 CNAME 目标。
+func queryDOH(ctx context.Context, endpoint, name, qtype string) (ips []string, cname string, err error) {
+	u := fmt.Sprintf(endpoint, url.QueryEscape(name), qtype)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, "", err
@@ -66,6 +67,10 @@ func queryDOH(ctx context.Context, endpoint, name string) (ips []string, cname s
 		switch ans.Type {
 		case 1: // A
 			if ip := net.ParseIP(strings.TrimSpace(ans.Data)); ip != nil && ip.To4() != nil {
+				ips = append(ips, ip.To4().String())
+			}
+		case 28: // AAAA
+			if ip := net.ParseIP(strings.TrimSpace(ans.Data)); ip != nil && ip.To4() == nil {
 				ips = append(ips, ip.String())
 			}
 		case 5: // CNAME
@@ -124,25 +129,29 @@ func atoiSafe(s string) (int, bool) {
 }
 
 // discoverBackendIPs 在常规 DNS 拿不到地址时兜底：
-// 用 DoH 问节点的 CNAME，枚举后端池兄弟名，逐个解析出 A 记录。
+// 用 DoH 问节点的 CNAME，枚举后端池兄弟名，逐个解析出 A/AAAA 记录。
 func discoverBackendIPs(ctx context.Context, host string, maxSiblings int) []string {
 	var cname string
 	var ips []string
 	for _, ep := range dohEndpoints {
-		qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		got, cn, err := queryDOH(qctx, ep, host)
-		cancel()
-		if err != nil {
-			continue
+		for _, qt := range []string{"A", "AAAA"} {
+			qctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			got, cn, err := queryDOH(qctx, ep, host, qt)
+			cancel()
+			if err != nil {
+				continue
+			}
+			ips = append(ips, got...)
+			if cn != "" && cname == "" {
+				cname = cn
+			}
 		}
-		ips = append(ips, got...)
-		if cn != "" {
-			cname = cn
+		if cname != "" || len(ips) > 0 {
 			break
 		}
-		if len(got) > 0 {
-			return ips // 直连就有 A 记录，不需要枚举
-		}
+	}
+	if len(ips) > 0 && cname == "" {
+		return dedupeStringsKeepOrder(ips) // 直连就有 A/AAAA 记录，不需要枚举
 	}
 	if cname == "" {
 		return ips
@@ -158,14 +167,20 @@ func discoverBackendIPs(ctx context.Context, host string, maxSiblings int) []str
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sctx, scancel := context.WithTimeout(ctx, 4*time.Second)
-			defer scancel()
 			for _, ep := range dohEndpoints {
-				got, _, err := queryDOH(sctx, ep, s)
-				if err == nil && len(got) > 0 {
-					mu.Lock()
-					ips = append(ips, got...)
-					mu.Unlock()
+				gotAny := false
+				for _, qt := range []string{"A", "AAAA"} {
+					sctx, scancel := context.WithTimeout(ctx, 4*time.Second)
+					got, _, err := queryDOH(sctx, ep, s, qt)
+					scancel()
+					if err == nil && len(got) > 0 {
+						mu.Lock()
+						ips = append(ips, got...)
+						mu.Unlock()
+						gotAny = true
+					}
+				}
+				if gotAny {
 					return
 				}
 			}

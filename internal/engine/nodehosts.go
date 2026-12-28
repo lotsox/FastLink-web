@@ -51,8 +51,8 @@ func ResolveNodeHosts(nodes []store.Node, pins map[string][]string, dnsBudget, p
 		if cands[host] == nil {
 			cands[host] = map[string]bool{}
 		}
-		for _, ip := range ips {
-			if net.ParseIP(ip) != nil && strings.Contains(ip, ".") {
+		for _, raw := range ips {
+			if ip := normalizeHostIP(raw); ip != "" {
 				cands[host][ip] = true
 			}
 		}
@@ -128,18 +128,18 @@ func ResolveNodeHosts(nodes []store.Node, pins map[string][]string, dnsBudget, p
 	if len(probes) > 0 {
 		live := make([]bool, len(probes))
 		var pw sync.WaitGroup
+		sem := make(chan struct{}, 48) // 并发探测限流，避免瞬时大量 SYN 把 NAT/连接跟踪表打满造成假阴性
 		for i, p := range probes {
 			i, p := i, p
 			pw.Add(1)
 			go func() {
 				defer pw.Done()
-				ports := dedupeInts(portsByHost[p.host])
-				if len(ports) > 3 {
-					ports = ports[:3]
-				}
+				ports := samplePorts(dedupeInts(portsByHost[p.host]), 6)
 				for _, port := range ports {
+					sem <- struct{}{}
 					d := net.Dialer{Timeout: probeBudget}
 					conn, err := d.Dial("tcp", net.JoinHostPort(p.ip, fmt.Sprint(port)))
+					<-sem
 					if err == nil {
 						_ = conn.Close()
 						live[i] = true
@@ -186,5 +186,41 @@ func dedupeInts(in []int) []int {
 		}
 	}
 	sort.Ints(out)
+	return out
+}
+
+// normalizeHostIP 规范化候选地址：接受 IPv4 与 IPv6（含 ::ffff: 映射，归一为 IPv4），
+// 丢弃回环、私网、链路本地等不可能作为机场边缘的地址。
+func normalizeHostIP(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return ""
+	}
+	return ip.String()
+}
+
+// samplePorts 从已排序的端口表里等距采样至多 max 个端口（含首尾）。
+// 节点端口通常相邻（14101..14156），只测最小几个会漏判「部分端口存活」的边缘。
+func samplePorts(ports []int, max int) []int {
+	if max <= 0 || len(ports) == 0 {
+		return nil
+	}
+	if len(ports) <= max {
+		return ports
+	}
+	if max == 1 {
+		return ports[:1]
+	}
+	out := make([]int, 0, max)
+	for i := 0; i < max; i++ {
+		idx := i * (len(ports) - 1) / (max - 1)
+		out = append(out, ports[idx])
+	}
 	return out
 }

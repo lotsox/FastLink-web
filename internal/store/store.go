@@ -215,32 +215,42 @@ func defaults(c *Config, fresh, hasSubRefresh bool) (adminReset bool) {
 
 func Get() *Config { mu.Lock(); defer mu.Unlock(); return current }
 
-// LearnHostIPs 把探测到的可用节点域名 IP 并入缓存（下次探测时作为候选）。
-// 返回是否发生变化，调用方可据此决定是否落盘。
-func (c *Config) LearnHostIPs(m map[string][]string) bool {
+// SetHostIPs 用本次探测到的可用节点域名 IP 整体替换缓存。
+// 旧实现只增不删，历史死 IP 会无限累积（实测膨胀到 105 个、98% 不可达），
+// 既拖慢探测又放大「全部不可达」误判。返回是否发生变化，调用方可据此决定是否落盘。
+func (c *Config) SetHostIPs(m map[string][]string) bool {
 	if len(m) == 0 {
 		return false
 	}
-	if c.HostCache == nil {
-		c.HostCache = map[string][]string{}
-	}
-	changed := false
+	next := make(map[string][]string, len(m))
 	for host, ips := range m {
-		for _, ip := range ips {
-			found := false
-			for _, old := range c.HostCache[host] {
-				if old == ip {
-					found = true
-					break
-				}
-			}
-			if !found {
-				c.HostCache[host] = append(c.HostCache[host], ip)
-				changed = true
+		if len(ips) > 0 {
+			next[host] = append([]string(nil), ips...)
+		}
+	}
+	if len(next) == 0 || equalHostIPs(c.HostCache, next) {
+		return false
+	}
+	c.HostCache = next
+	return true
+}
+
+func equalHostIPs(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for host, ips := range a {
+		other, ok := b[host]
+		if !ok || len(other) != len(ips) {
+			return false
+		}
+		for i := range ips {
+			if ips[i] != other[i] {
+				return false
 			}
 		}
 	}
-	return changed
+	return true
 }
 
 func Save() error {

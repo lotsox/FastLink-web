@@ -761,11 +761,11 @@ func (s *Server) handleSubManual(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.cfg.Mu.Lock()
-	s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
+	s.cfg.Nodes = MergeCustomNodes(s.cfg, nodes)
 	s.cfg.SubRaw = text
 	s.cfg.Account.Source = src
 	s.cfg.Account.LastRefresh = time.Now().Unix()
-	fixChain(s.cfg)
+	FixChain(s.cfg)
 	total := len(s.cfg.Nodes)
 	s.cfg.Mu.Unlock()
 	if err := store.Save(); err != nil {
@@ -909,7 +909,7 @@ func parseSubscriptionNodes(body []byte) ([]store.Node, error) {
 
 func (s *Server) applyParsedSubscriptionLocked(nodes []store.Node, body []byte, userinfo, source string, keepCustom bool) {
 	if keepCustom {
-		s.cfg.Nodes = mergeCustomNodes(s.cfg, nodes)
+		s.cfg.Nodes = MergeCustomNodes(s.cfg, nodes)
 	} else {
 		s.cfg.Nodes = append([]store.Node(nil), nodes...)
 	}
@@ -927,7 +927,7 @@ func (s *Server) applyParsedSubscriptionLocked(nodes []store.Node, body []byte, 
 			s.cfg.Account.ExpireUnix = e
 		}
 	}
-	fixChain(s.cfg)
+	FixChain(s.cfg)
 }
 
 func (s *Server) applySubscription(body []byte, userinfo, source string, keepCustom bool) (int, error) {
@@ -941,11 +941,11 @@ func (s *Server) applySubscription(body []byte, userinfo, source string, keepCus
 	return len(nodes), nil
 }
 
-// mergeCustomNodes 在导入订阅时保留用户自建节点。
+// MergeCustomNodes 在导入订阅时保留用户自建节点。
 // 订阅里通常只有机场节点，而链式的出口往往是自建落地（如 clean）；
 // 直接整体替换会把它删掉，导致链式静默失效。判定标准：旧节点里
 // 标记为 Custom 或被链式引用（出口或入口）的，予以保留；且不允许同名订阅节点覆盖 Custom 节点。
-func mergeCustomNodes(c *store.Config, fresh []store.Node) []store.Node {
+func MergeCustomNodes(c *store.Config, fresh []store.Node) []store.Node {
 	if c == nil || len(c.Nodes) == 0 {
 		return fresh
 	}
@@ -987,7 +987,7 @@ func mergeCustomNodes(c *store.Config, fresh []store.Node) []store.Node {
 	return out
 }
 
-func fixChain(c *store.Config) {
+func FixChain(c *store.Config) {
 	exists := map[string]bool{}
 	for _, n := range c.Nodes {
 		exists[n.Name] = true
@@ -1184,7 +1184,7 @@ func (s *Server) startWithBuiltConfigLocked(snap *store.Config, res *engine.Buil
 	}
 	if len(res.HostIPs) > 0 {
 		s.cfg.Mu.Lock()
-		changed := s.cfg.LearnHostIPs(res.HostIPs)
+		changed := s.cfg.SetHostIPs(res.HostIPs)
 		s.cfg.Mu.Unlock()
 		if changed {
 			_ = store.Save()
@@ -2016,7 +2016,7 @@ func (s *Server) handleImportClient(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	fixChain(s.cfg)
+	FixChain(s.cfg)
 	entries := append([]string(nil), s.cfg.EntryNodes...)
 	exit := s.cfg.ExitNode
 	s.cfg.Mu.Unlock()

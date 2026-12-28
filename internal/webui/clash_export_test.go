@@ -467,7 +467,7 @@ func TestCustomNodeCRUDAndModes(t *testing.T) {
 		t.Fatalf("EntryNodes not updated on rename: %v", s.cfg.EntryNodes)
 	}
 
-	// 5. DELETE removes node and calls fixChain
+	// 5. DELETE removes node and calls FixChain
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, authedReq(s, http.MethodDelete, "/api/nodes/custom", `{"name":"my-socks-renamed"}`))
 	if rec.Code != http.StatusOK {
@@ -503,7 +503,7 @@ func TestMergeCustomNodesPreservesUnreferencedCustomNodes(t *testing.T) {
 	fresh := []store.Node{
 		{Name: "sub-new", Type: "trojan", Server: "4.4.4.4", Port: 443},
 	}
-	merged := mergeCustomNodes(cfg, fresh)
+	merged := MergeCustomNodes(cfg, fresh)
 
 	got := map[string]bool{}
 	for _, n := range merged {

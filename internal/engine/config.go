@@ -225,16 +225,33 @@ func BuildConfig(cfg *store.Config, nodes []store.Node, entries []string, exit s
 	for h, ips := range cfg.HostPins {
 		extra[h] = append(extra[h], ips...)
 	}
-	if hostMap, warns := ResolveNodeHosts(nodes, extra, 3*time.Second, 4*time.Second); len(hostMap) > 0 {
+	probed, warns := ResolveNodeHosts(nodes, extra, 3*time.Second, 4*time.Second)
+	res.Warnings = append(res.Warnings, warns...)
+	hostMap := probed
+	if len(hostMap) == 0 && len(cfg.HostCache) > 0 {
+		// 降级保护：探测全空时沿用上次可用 IP 作为 hosts，避免一次瞬时误判把配置打成无 hosts 全断。
+		// 降级结果不回灌 HostCache（res.HostIPs 保持 nil），下次重建仍以新探测为准。
+		fallback := map[string][]string{}
+		for _, n := range nodes {
+			server := strings.TrimSpace(n.Server)
+			if ips := cfg.HostCache[server]; len(ips) > 0 {
+				fallback[server] = append([]string(nil), ips...)
+			}
+		}
+		if len(fallback) > 0 {
+			hostMap = fallback
+			res.Warnings = append(res.Warnings, "探测全部失败，沿用上次可用 IP（降级）")
+		}
+	}
+	if len(hostMap) > 0 {
 		hosts := map[string]interface{}{}
 		for h, ips := range hostMap {
 			hosts[h] = ips
 		}
 		c["hosts"] = hosts
-		res.Warnings = append(res.Warnings, warns...)
-		res.HostIPs = hostMap
-	} else if len(warns) > 0 {
-		res.Warnings = append(res.Warnings, warns...)
+	}
+	if len(probed) > 0 {
+		res.HostIPs = probed
 	}
 
 	out, err := yaml.Marshal(c)

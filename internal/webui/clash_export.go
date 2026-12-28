@@ -620,7 +620,7 @@ func (s *Server) handleCustomNodeDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.cfg.Nodes = append(s.cfg.Nodes[:idx], s.cfg.Nodes[idx+1:]...)
-	fixChain(s.cfg)
+	FixChain(s.cfg)
 	s.cfg.Mu.Unlock()
 
 	if err := store.Save(); err != nil {
