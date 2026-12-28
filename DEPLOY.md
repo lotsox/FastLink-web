@@ -260,6 +260,49 @@ systemctl daemon-reload && systemctl enable --now flapp-a-exit-sync
 
 两脚本均依赖 `jq`、`python3`、`curl`；A 口同步脚本可用环境变量 `FLAPP_APP_CONFIG` / `FLAPP_CORE_CONFIG` / `FLAPP_CTRL` / `FLAPP_SYNC_DRY_RUN` 覆盖路径与 dry-run。
 
+### 7.2 客户端节点自动同步（Windows 兜底，补齐发现源）
+
+**为什么需要**：机场节点域名会周期性轮换，旧域名在公共 DNS 变成 NXDOMAIN；订阅 token 又常是一次性/短时效的。
+此时引擎的 DoH 兄弟池发现也无从下手（老域名没 CNAME）。唯一稳定源头是 Windows 上能正常联网的
+Fastlink 客户端——它刷新订阅后会把最新节点（含新域名）留在进程内存里。
+
+**工具**：`tools/sync_client_nodes.ps1`（复用 `tools/dump_client_nodes.ps1` 扫内存导出 YAML），运行在装有
+Fastlink 客户端的 Windows 机器上，每 10 分钟由计划任务执行一次：
+
+1. 客户端在运行 → 导出节点 YAML（服务器没开客户端时，若本地 flapp-web 不健康且过了冷却，会按配置自动拉起客户端）；
+2. 读取各部署点当前的机场节点域名，**只在客户端域名未被覆盖时同步**：
+   - `local`（WSL 部署点）：Web API `POST /api/sub/manual`；
+   - `remote`（如 3.89）：经 SSH 执行 `systemctl stop` → `flapp-web -data <data> -import-nodes <file>` →
+     `systemctl start`（不需要 Web 管理口令；导入前自动备份 `config.json.bak-client-*`，合并规则与 Web 手动导入一致：
+     保留自建节点与链式引用）；
+3. 脚本自身无输出即“无需同步”，动作与错误写入 `%LOCALAPPDATA%\flapp-sync\sync.log`。
+
+**本机配置**（机器本地、**不要入库**）：`%APPDATA%\flapp-sync\config.json`
+
+```json
+{
+  "local":  { "url": "http://<WSL 的 flapp-web 地址>:8080", "user": "admin", "pass": "<Web 管理口令>" },
+  "remote": { "ssh": "192.168.3.89", "dataDir": "/opt/flapp/data",
+              "bin": "/opt/flapp/bin/flapp-web", "service": "flapp-web" },
+  "clientExe": "C:\\Program Files (x86)\\Fastlink-极速版\\Fastlink.exe",
+  "wslDistro": "kali-linux",
+  "autoLaunchClient": true,
+  "launchCooldownMinutes": 30
+}
+```
+
+`local` / `remote` / `wslDistro` 均可省略；`autoLaunchClient=false` 或参数 `-NoLaunchClient` 可禁用自动拉起客户端。
+部署副本放到 `%LOCALAPPDATA%\flapp-sync\`（连同 `dump_client_nodes.ps1`），注册当前用户计划任务（登录会话内运行，每 10 分钟）：
+
+```powershell
+schtasks /Create /F /TN "FlappClientNodeSync" /SC MINUTE /MO 10 /IT /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"$env:LOCALAPPDATA\flapp-sync\sync_client_nodes.ps1\""
+```
+
+手动验证：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\sync_client_nodes.ps1 -DryRun`（只打印将要同步的目标）。
+
+> `flapp-web -import-nodes <file>` 是离线导入入口：读 Clash YAML 或分享链接 → 合并到 `data/config.json` 后退出。
+> **必须先停服务再执行**（运行中的进程会用内存配置回写覆盖）。
+
 ---
 
 ## 8. 故障排查

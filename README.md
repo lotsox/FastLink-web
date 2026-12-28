@@ -216,7 +216,12 @@ flapp-web.exe -import-client
 
    它从客户端进程内存里取出完整节点列表（实测导出 72 个 `anytls` 节点），
    把生成的 YAML 粘进「手动导入」即可。适合订阅链接一次性、无法重放的场景。
-4. **粘贴订阅地址 / 节点文本**：在能连通的机器上复制订阅链接，粘到「手动导入」；或直接贴 `ss:// vmess:// trojan:// vless:// hysteria2:// tuic://` 与整段 Clash YAML。
+4. **自动同步兜底（`tools/sync_client_nodes.ps1`）**：把上面一步做成可定时运行的脚本——
+   Fastlink 客户端运行/按需拉起时，从进程内存导出节点 YAML，只在节点域名变化时同步：
+   本地 WSL 走 `POST /api/sub/manual`；无 Web 管理口令的部署点（如 3.89）经 SSH
+   停服务 → `flapp-web -data <data> -import-nodes <file>` → 起服务（使用与 Web 手动导入
+   相同的合并规则，自动保留自建节点与链式引用）。配置与 Windows 计划任务见 `DEPLOY.md` §7.2。
+5. **粘贴订阅地址 / 节点文本**：在能连通的机器上复制订阅链接，粘到「手动导入」；或直接贴 `ss:// vmess:// trojan:// vless:// hysteria2:// tuic://` 与整段 Clash YAML。
 
 > 面板是否可达，用「环境自检」按钮或 `GET /api/selfcheck` 查看：内核版本、端口、DNS、以及**直连 / 经节点**两条路径下每个域名的探测结果。
 
@@ -241,7 +246,8 @@ VPS 只保存节点 YAML（自己导出的文件或手动导入；该文件含�
 - 概览页「出口健康」显示 `正常 121ms（香港-01）` 或 `异常：…`；
 - 也可 `POST /api/health` 手动触发。
 
-看到红色时，再回 PC 跑一次 `tools/dump_client_nodes.ps1` 重新导入即可（一条命令，不需要碰 token）。
+看到红色时，再回 PC 跑一次 `tools/dump_client_nodes.ps1` 重新导入即可（一条命令，不需要碰 token）；
+装好 `tools/sync_client_nodes.ps1` + Windows 计划任务后，这一步也会在检测到不健康时自动完成（见 `DEPLOY.md` §7.2）。
 
 **B. 面板自动刷新模式（需要能打通面板 API）**
 

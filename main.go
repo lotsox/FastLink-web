@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ func main() {
 		pBase     = flag.String("panel-base", "", "面板地址（可选，留空用已保存值或内置域名）")
 		pLogin    = flag.Bool("panel-login", false, "用账号密码登录面板并拉取订阅，成功后退出（不需要 Web 控制台）")
 		impCreds  = flag.Bool("import-creds", false, "从本机 Fastlink 客户端读出账号+密码，写入 data/config.json 后退出")
+		impNodes  = flag.String("import-nodes", "", "从文件导入节点（Clash YAML 或分享链接）并合并到 data/config.json 后退出（需先停服务；供无 Web 口令的部署点离线同步）")
 	)
 	flag.Parse()
 
@@ -75,6 +77,12 @@ func main() {
 	if *pLogin {
 		if err := runPanelLogin(cfg, *pBase, *pEmail, *pPass); err != nil {
 			log.Fatalf("面板登录失败: %v", err)
+		}
+		return
+	}
+	if *impNodes != "" {
+		if err := runImportNodes(cfg, *impNodes); err != nil {
+			log.Fatalf("导入节点失败: %v", err)
 		}
 		return
 	}
@@ -241,6 +249,69 @@ func applyPanelInfo(a *store.Account, m map[string]interface{}) {
 	if e := num("expired_at"); e > 0 {
 		a.ExpireUnix = e
 	}
+}
+
+// runImportNodes 离线导入节点（Clash YAML 或分享链接）并合并到 config.json。
+// 与 Web「手动导入」复用同一套合并规则（保留自建节点与链式引用、修剪链）。
+// 供无 Web 管理口令的部署点（如仅 SSH 可达的服务器）同步节点：请先停服务再执行，随后启动服务。
+func runImportNodes(cfg *store.Config, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	text := string(raw)
+	nodes, errs := subparse.ParseShareLinks(text)
+	src := "manual"
+	if len(nodes) == 0 {
+		n2, _, perr := subparse.ParseClash(raw)
+		if perr != nil {
+			if len(errs) > 0 {
+				return fmt.Errorf("未能解析出任何节点（分享链接错误: %v；YAML: %v）", errs, perr)
+			}
+			return fmt.Errorf("解析节点失败: %w", perr)
+		}
+		nodes = n2
+		src = "yaml"
+	}
+	if len(nodes) == 0 {
+		return fmt.Errorf("未能解析出任何节点")
+	}
+
+	// 保存前备份（服务必须先停，避免运行中进程回写覆盖本次导入）
+	if old, rerr := os.ReadFile(filepath.Join(store.DataDir(), "config.json")); rerr == nil {
+		bp := filepath.Join(store.DataDir(), "config.json.bak-client-"+time.Now().Format("20060102-150405"))
+		if werr := os.WriteFile(bp, old, 0o600); werr == nil {
+			fmt.Printf("已备份: %s\n", bp)
+		}
+	}
+	cfg.Nodes = webui.MergeCustomNodes(cfg, nodes)
+	cfg.SubRaw = text
+	cfg.Account.Source = src
+	cfg.Account.LastRefresh = time.Now().Unix()
+	webui.FixChain(cfg)
+	if err := store.Save(); err != nil {
+		return fmt.Errorf("保存配置失败: %w", err)
+	}
+	servers := map[string]bool{}
+	airport := 0
+	custom := 0
+	for _, n := range cfg.Nodes {
+		if n.Custom {
+			custom++
+			continue
+		}
+		airport++
+		if s := strings.TrimSpace(n.Server); s != "" {
+			servers[s] = true
+		}
+	}
+	list := make([]string, 0, len(servers))
+	for s := range servers {
+		list = append(list, s)
+	}
+	sort.Strings(list)
+	fmt.Printf("已导入 %d 个机场节点（共 %d 个，保留自建 %d 个）\n  节点域名: %s\n", airport, len(cfg.Nodes), custom, strings.Join(list, ", "))
+	return nil
 }
 
 func runImport(dir string) {
